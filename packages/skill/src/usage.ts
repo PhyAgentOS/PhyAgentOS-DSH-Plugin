@@ -31,8 +31,9 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
 | stop it | \`forge_runtime_stop\` |
 | read startup problems | \`forge_runtime_logs\` |
 | see what a running skill can do | \`forge_tool_context\` (readiness, frames, units) |
-| command the robot / run a query | \`forge_tool_call\` |
-| read an async result | \`forge_invocation_read\` |
+| command the robot / run a query | \`forge_tool_call\` (waits via SSE by default for actions) |
+| wait on a \`wait: false\` async invocation (SSE) | \`forge_invocation_wait\` |
+| inspect an invocation snapshot once | \`forge_invocation_read\` |
 | change tuning (control_hz, poses, frames…) | \`forge_profile_files\` → \`forge_profile_read\` → \`forge_profile_write\` |
 | diagnose why it will not run | \`forge_skill_doctor\`; full report with \`forge_doctor_report\` |
 | verify the machine can run Forge at all (right after installing the plugin) | \`forge_environment_check\` |
@@ -56,9 +57,13 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
    mid-task without saying so.
 5. **One runtime per gateway.** Starting a second profile on a busy gateway fails; stop the
    current one first.
-6. **Actions are asynchronous and physical.** \`forge_tool_call\` on an action/session returns
-   an invocation id; read it with \`forge_invocation_read\`. A timeout or \`unknown\` outcome is
-   **not** permission to retry — inspect first. Real (non-simulation) skills can move hardware.
+6. **Actions are asynchronous, event-driven (SSE), and physical.** \`forge_tool_call\` on an
+   action/session automatically subscribes to Gateway SSE (\`GET /invocations/{id}/events\`)
+   and returns the terminal status and outputs directly. Only pass \`wait: false\` when
+   dispatching concurrent actions, then block with \`forge_invocation_wait\` — never run
+   sleep/timer polling loops against \`forge_invocation_read\` (which is for one-shot
+   inspection/reconciliation). A timeout or \`unknown\` outcome is **not** permission to retry
+   — inspect first. Real (non-simulation) skills can move hardware.
 7. **Diagnose with codes.** On failure run \`forge_skill_doctor\` and report the \`FORGE_*\`
    code plus its fix hint, instead of retrying the same call.
 
@@ -115,7 +120,7 @@ When the user explicitly asks to set up or configure a new machine's Forge runti
 5. **Skill-specific prep (models, venvs, hardware)**: large model weights are never hosted in the internal Forge Registry — check \`forge_model_search\` first to reuse existing weights under \`<home>/models\`, and run the skill's own preparation/download script (writing into \`$FORGE_MODELS_DIR/<id>/<revision>/\` with \`receipt.json\`) plus any host hardware checks (CAN/USB/udev) before starting a real-hardware profile.
 `
 
-export const USAGE_SYSTEM_SECTION = `Forge skills: use the forge_* tools rather than editing installed files. Call forge_skill_list/inspect before assuming a skill name or profile. profile files are changed only through forge_profile_read + forge_profile_write (full content; returns a diff and restartRequired), then restart the runtime. Plugin configuration in cordis.patch.yml is changed only through forge_config_read + forge_config_write (validated, backed up, merged by default). Installs are background jobs: poll forge_install_status. Action results are asynchronous: read forge_invocation_read and never retry an unknown outcome; real skills may move hardware. On failure report the FORGE_* code from forge_skill_doctor instead of retrying blindly. For creating, modifying, packaging or debugging a skill bundle, load the forge-skill-development skill; look up node repositories with forge_repo_search / forge_repo_info and local model weights with forge_model_search / forge_model_info / forge_model_verify. After the plugin is installed, or when the user asks whether this machine is ready, run forge_environment_check; when the user explicitly asks to bootstrap a new machine's Dora/runtime environment, use forge_environment_setup and forge_config_write.`
+export const USAGE_SYSTEM_SECTION = `Forge skills: use the forge_* tools rather than editing installed files. Call forge_skill_list/inspect before assuming a skill name or profile. profile files are changed only through forge_profile_read + forge_profile_write (full content; returns a diff and restartRequired), then restart the runtime. Plugin configuration in cordis.patch.yml is changed only through forge_config_read + forge_config_write (validated, backed up, merged by default). Installs are background jobs: poll forge_install_status. Action calls use Gateway SSE by default (forge_tool_call waits until terminal; pass wait=false + forge_invocation_wait for concurrent actions; never poll forge_invocation_read in a sleep loop) and never retry an unknown outcome; real skills may move hardware. On failure report the FORGE_* code from forge_skill_doctor instead of retrying blindly. For creating, modifying, packaging or debugging a skill bundle, load the forge-skill-development skill; look up node repositories with forge_repo_search / forge_repo_info and local model weights with forge_model_search / forge_model_info / forge_model_verify. After the plugin is installed, or when the user asks whether this machine is ready, run forge_environment_check; when the user explicitly asks to bootstrap a new machine's Dora/runtime environment, use forge_environment_setup and forge_config_write.`
 
 
 /**
