@@ -73,12 +73,19 @@ const TOOLS = [
   tool('forge_runtime_stop', 'Stop a skill runtime.', { name: str('Skill name'), force: bool('Force stop') }, ['name']),
   tool('forge_runtime_logs', 'Read the tail of a runtime log.', { name: str('Skill name'), lines: num('Line count, default 120') }, ['name']),
   tool('forge_tool_context', 'Read a ToolSpec context without invoking.', { name: str('Skill name'), tool_id: str('Tool id') }, ['name', 'tool_id']),
-  tool('forge_tool_call', 'Invoke a Forge tool on a running skill.', {
+  tool('forge_tool_call', 'Invoke a Forge tool on a running skill (actions/sessions wait via Gateway SSE by default; set wait=false for async invocation_id).', {
     name: str('Skill name'),
     tool_id: str('Tool id'),
     arguments: { type: 'object', description: 'Tool arguments', additionalProperties: true },
+    wait: bool('Wait for async 202 invocations over Gateway SSE until terminal (default true)'),
+    wait_timeout_ms: num('Optional SSE wait timeout in milliseconds (default 120000)'),
   }, ['name', 'tool_id']),
-  tool('forge_invocation_read', 'Read status and result of an invocation.', { name: str('Skill name'), invocation_id: str('Invocation id') }, ['name', 'invocation_id']),
+  tool('forge_invocation_wait', 'Wait for an async invocation over Gateway SSE until terminal and return status/outputs.', {
+    name: str('Skill name'),
+    invocation_id: str('Invocation id'),
+    timeout_ms: num('Optional SSE wait timeout in milliseconds (default 120000)'),
+  }, ['name', 'invocation_id']),
+  tool('forge_invocation_read', 'Read one-shot status and result snapshot of an invocation (prefer forge_invocation_wait over polling).', { name: str('Skill name'), invocation_id: str('Invocation id') }, ['name', 'invocation_id']),
   tool('forge_cache_summary', 'Summarize the node cache.', {}, []),
   tool('forge_cache_gc', 'Remove unreferenced node artifacts.', { dry_run: bool('Measure only') }, []),
   tool('forge_model_search', 'Search or list local Forge model weights under <home>/models.', { query: str('Optional free-text query'), id: str('Optional exact model id'), tag: str('Optional tag filter'), skill: str('Optional referencing skill name') }, []),
@@ -132,7 +139,11 @@ async function dispatch(name, args) {
     case 'forge_runtime_stop': return operations.runtimeStop(args.name, args.force === true)
     case 'forge_runtime_logs': return { log: await operations.runtimeLogs(args.name, args.lines ?? 120) }
     case 'forge_tool_context': return operations.toolContext(args.name, args.tool_id)
-    case 'forge_tool_call': return operations.toolCall(args.name, args.tool_id, args.arguments ?? {})
+    case 'forge_tool_call': return operations.toolCall(args.name, args.tool_id, args.arguments ?? {}, {
+      ...(args.wait === undefined ? {} : { wait: args.wait }),
+      ...(args.wait_timeout_ms === undefined ? {} : { waitTimeoutMs: args.wait_timeout_ms }),
+    })
+    case 'forge_invocation_wait': return operations.invocationWait(args.name, args.invocation_id, args.timeout_ms)
     case 'forge_invocation_read': return operations.invocationRead(args.name, args.invocation_id)
     case 'forge_cache_summary': return operations.cacheSummary()
     case 'forge_cache_gc': return operations.cacheGc(args.dry_run === true)

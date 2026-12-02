@@ -47,7 +47,9 @@ try {
           'forge start <name> <profile> --run    start as an isolated dora run process',
           'forge stop <name> [--force]',
           'forge logs <name> [lines]',
-          'forge call <name> <tool_id> [json]',
+          'forge call <name> <tool_id> [json] [--no-wait] [--timeout <ms>]',
+          'forge wait <name> <invocation_id> [--timeout <ms>]',
+          'forge invocation <name> <invocation_id>',
           'forge repos [query] [--category adapter]',
           'forge repo <id_or_node>',
           'forge docs <name> [file]',
@@ -155,8 +157,58 @@ try {
       break
     }
     case 'call': {
-      const [name, toolId, raw] = argv
-      json(await operations.toolCall(requireArg(name, 'call <name> <tool_id> [json]'), requireArg(toolId, 'call <name> <tool_id> [json]'), raw === undefined ? {} : JSON.parse(raw)))
+      const noWait = argv.includes('--no-wait')
+      const timeoutIndex = argv.indexOf('--timeout')
+      const waitTimeoutMs = timeoutIndex >= 0 ? Number(argv[timeoutIndex + 1]) : undefined
+      const positional = []
+      for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] === '--no-wait') continue
+        if (argv[i] === '--timeout') {
+          i += 1
+          continue
+        }
+        positional.push(argv[i])
+      }
+      const [name, toolId, raw] = positional
+      json(await operations.toolCall(
+        requireArg(name, 'call <name> <tool_id> [json] [--no-wait] [--timeout <ms>]'),
+        requireArg(toolId, 'call <name> <tool_id> [json] [--no-wait] [--timeout <ms>]'),
+        raw === undefined ? {} : JSON.parse(raw),
+        {
+          ...(noWait ? { wait: false } : {}),
+          ...(waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) ? { waitTimeoutMs } : {}),
+        },
+      ))
+      break
+    }
+    case 'wait': {
+      const timeoutIndex = argv.indexOf('--timeout')
+      const timeoutMs = timeoutIndex >= 0 ? Number(argv[timeoutIndex + 1]) : undefined
+      const positional = []
+      for (let i = 0; i < argv.length; i += 1) {
+        if (argv[i] === '--timeout') {
+          i += 1
+          continue
+        }
+        positional.push(argv[i])
+      }
+      const [name, invocationId] = positional
+      json(await operations.invocationWait(
+        requireArg(name, 'wait <name> <invocation_id> [--timeout <ms>]'),
+        requireArg(invocationId, 'wait <name> <invocation_id> [--timeout <ms>]'),
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) ? timeoutMs : undefined,
+      ))
+      break
+    }
+    case 'invocation': {
+      const [name, invocationId] = argv
+      json({
+        ok: true,
+        ...await operations.invocationRead(
+          requireArg(name, 'invocation <name> <invocation_id>'),
+          requireArg(invocationId, 'invocation <name> <invocation_id>'),
+        ),
+      })
       break
     }
     case 'repos': {

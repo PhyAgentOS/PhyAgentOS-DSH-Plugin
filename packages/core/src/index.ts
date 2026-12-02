@@ -22,7 +22,7 @@ export type {
   ForgeSkillEntry,
 } from './catalog.js'
 export { ForgeOperations } from './operations.js'
-export type { ForgeOperationsOptions, SkillSummaryRow } from './operations.js'
+export type { ForgeOperationsOptions, SkillSummaryRow, ToolCallOptions } from './operations.js'
 export { withLock } from './lock.js'
 export type { LockOptions } from './lock.js'
 export { exportPortableSkill } from './portable.js'
@@ -102,5 +102,15 @@ export { SkillFileStore } from './skill-files.js'
 export type { ProfileFile, SkillProfileTree, SkillTree } from './skill-files.js'
 export { SkillRuntimeManager } from './runtime.js'
 export type { PreflightResult, RuntimeCheck, RuntimeManagerOptions, RuntimeState } from './runtime.js'
-export { ForgeToolClient } from './tool-client.js'
-export type { GatewayResult, GatewayTool } from './tool-client.js'
+export {
+  DEFAULT_WAIT_TIMEOUT_MS,
+  ForgeToolClient,
+  TERMINAL_INVOCATION_PHASES,
+} from './tool-client.js'
+export type {
+  GatewayResult,
+  GatewayTool,
+  InvocationEvent,
+  WaitInvocationOptions,
+  WaitInvocationResult,
+} from './tool-client.js'

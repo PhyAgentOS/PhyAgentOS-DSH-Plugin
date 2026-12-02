@@ -36,7 +36,18 @@ import { ForgeRegistryClient, type RegistrySkillSummary } from './registry.js'
 import { SkillRuntimeManager, type RuntimeState } from './runtime.js'
 import { DshProfileStore, type ForgeBackup, type ForgeRowConfig } from './settings.js'
 import { SkillFileStore, type SkillTree } from './skill-files.js'
-import { ForgeToolClient } from './tool-client.js'
+import {
+  DEFAULT_WAIT_TIMEOUT_MS,
+  ForgeToolClient,
+  type WaitInvocationResult,
+} from './tool-client.js'
+
+export interface ToolCallOptions {
+  /** Wait for async (HTTP 202) Action/Session invocations over Gateway SSE until terminal. Defaults to true. */
+  readonly wait?: boolean
+  /** Client-side SSE wait budget in milliseconds (defaults to 120000). */
+  readonly waitTimeoutMs?: number
+}
 
 export interface ForgeOperationsOptions {
   readonly home: string
@@ -639,14 +650,74 @@ export class ForgeOperations {
     return (await this.clientFor(name)).context(toolId)
   }
 
-  async toolCall(name: string, toolId: string, args: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  async toolCall(
+    name: string,
+    toolId: string,
+    args: Record<string, unknown> = {},
+    options: ToolCallOptions = {},
+  ): Promise<Record<string, unknown>> {
     const client = await this.clientFor(name)
     const result = await client.invoke(toolId, args)
     void this.events.append('tool.call', { skill: name, tool: toolId, httpStatus: result.httpStatus, invocationId: result.invocationId ?? null })
+    if (result.httpStatus === 202 && result.invocationId !== undefined && options.wait !== false) {
+      const waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
+      const waited = await client.waitInvocation(result.invocationId, { timeoutMs: waitTimeoutMs })
+      void this.events.append('tool.wait', {
+        skill: name,
+        tool: toolId,
+        invocationId: result.invocationId,
+        phase: waited.phase,
+        terminal: waited.terminal,
+        timedOut: waited.timedOut,
+        via: waited.via,
+        eventsCount: waited.eventsCount,
+      })
+      return {
+        ok: waited.ok,
+        httpStatus: result.httpStatus,
+        invocationId: result.invocationId,
+        phase: waited.phase,
+        terminal: waited.terminal,
+        timedOut: waited.timedOut,
+        waited: true,
+        via: waited.via,
+        eventsCount: waited.eventsCount,
+        outputs: waited.outputs,
+        ...(waited.error === undefined ? {} : { error: waited.error }),
+        status: waited.status,
+        result: waited.result,
+        data: result.data,
+      }
+    }
     const payload = (result.data ?? {}) as Record<string, unknown>
     const inner = (payload['data'] ?? payload) as Record<string, unknown>
     const outputs = ((inner['response'] as Record<string, unknown> | undefined)?.['result'] as Record<string, unknown> | undefined)?.['outputs'] ?? null
-    return { ok: result.ok, httpStatus: result.httpStatus, invocationId: result.invocationId ?? null, outputs, data: result.data }
+    return {
+      ok: result.ok,
+      httpStatus: result.httpStatus,
+      invocationId: result.invocationId ?? null,
+      ...(result.phase === undefined ? {} : { phase: result.phase }),
+      waited: false,
+      outputs,
+      data: result.data,
+    }
+  }
+
+  async invocationWait(name: string, invocationId: string, timeoutMs?: number): Promise<WaitInvocationResult> {
+    const client = await this.clientFor(name)
+    const waited = await client.waitInvocation(invocationId, {
+      ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    })
+    void this.events.append('tool.wait', {
+      skill: name,
+      invocationId,
+      phase: waited.phase,
+      terminal: waited.terminal,
+      timedOut: waited.timedOut,
+      via: waited.via,
+      eventsCount: waited.eventsCount,
+    })
+    return waited
   }
 
   async invocationRead(name: string, invocationId: string): Promise<Record<string, unknown>> {

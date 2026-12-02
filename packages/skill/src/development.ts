@@ -201,7 +201,7 @@ robot-control-sim tools and routes (mujoco-piper):
     Caller → Gateway:  POST /tools/{tool_id}:invoke             (action/session → 202 + invocation_id)
                        POST /tools/{endpoint}/{operation}:invoke (query → 200)
                        GET  /tools, /tools/{id}/context
-                       GET  /invocations/{id}, /result; POST /cancel, /stop
+                       GET  /invocations/{id}, /events (SSE), /result; POST /cancel, /stop
     Gateway → provider: forge.tool.endpoint/v1alpha1 JSON envelopes in Arrow ToolMessage
     Provider SPI:       query | start,cancel,status,result | start,stop,status,result
 
@@ -362,15 +362,17 @@ invocation ids, and they keep the verification reproducible.
     forge_runtime_start   {name, profile}          # expect status=healthy
     forge_skill_doctor    {name, profile}          # dora + readiness + tool coverage
     forge_tool_context    {name, tool_id}          # frames/units, readiness
-    forge_tool_call       {name, tool_id, arguments}   # query answers inline
-    forge_invocation_read {name, invocation_id}    # action status and result
+    forge_tool_call       {name, tool_id, arguments}   # query inline; action waits via SSE (wait=true default)
+    forge_invocation_wait {name, invocation_id}    # SSE wait when forge_tool_call used wait=false
+    forge_invocation_read {name, invocation_id}    # one-shot snapshot inspection/reconciliation
     forge_runtime_logs    {name, lines}
     forge_runtime_stop    {name}
 
 Rules for an end-to-end run:
 
-- one Action at a time; read the terminal state with \`forge_invocation_read\`
-  before issuing the next call, never fire a batch and hope;
+- one Action at a time; let \`forge_tool_call\` wait over SSE (default \`wait: true\`)
+  or block via \`forge_invocation_wait\` instead of polling \`forge_invocation_read\`
+  in a sleep/timer loop, and never fire a batch and hope;
 - an Action's HTTP 202 / \`accepted\` is admission, not execution: only a terminal
   phase plus the result body proves success;
 - record for every step: tool_id, arguments, error_code, message, elapsed, and
