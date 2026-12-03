@@ -443,8 +443,9 @@ If a Forge 2 skill fails with "spawn dora1 ENOENT", configure runtime.dora1 or D
 - locks do not record source commits; use forge_node_info for the registry's github_url.
 - one runtime per gateway address; stop before switching profiles.
 - state.json is single-writer; do not run two hosts against one forge home.
-- Forge 2 support is version-scoped: dora 1.x CLI, process-owned flows, no coordinator; the manifest
-  still pins gateway_url and profiles the same way.
+- Forge 2 support is version-scoped: dora 1.x CLI (dora1), supporting both coordinator (mode="start")
+  and process-owned (mode="run") flows via forge_runtime_start; the manifest still pins gateway_url
+  and profiles the same way.
 
 ## 14. References
 
