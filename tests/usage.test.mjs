@@ -45,6 +45,9 @@ test('registers the forge-usage skill and the system prompt section', () => {
   assert.match(tools.text, /restart the runtime/)
   assert.match(rules.text, /FINAL for the turn/)
   assert.match(rules.text, /never do it to verify or unblock/)
+  assert.doesNotMatch(rules.text, /never forge_runtime_start/i)
+  assert.match(rules.text, /Forge 1 and Forge 2.*forge_runtime_start/i)
+  assert.match(rules.text, /PAOS_SKILL_ROOT/)
 })
 
 test('prompt flags can turn both off', () => {

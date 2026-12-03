@@ -26,7 +26,7 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
 | install / update a skill | \`forge_skill_install\` (background job) |
 | watch an install | \`forge_install_status\`; cancel with \`forge_install_cancel\` |
 | check for a newer version | \`forge_skill_update\` |
-| start a deployment | \`forge_runtime_start\` (name + profile) |
+| start a deployment | \`forge_runtime_start\` (name + profile, optional \`mode: "start" | "run"\`; handles both Forge 1 and Forge 2) |
 | see if it is running | \`forge_runtime_status\` |
 | stop it | \`forge_runtime_stop\` |
 | read startup problems | \`forge_runtime_logs\` |
@@ -132,5 +132,5 @@ export const RUNTIME_RULES_SECTION = `Forge runtime rules — these override the
 - Never repair a failure: do not stop or start a skill, restart a runtime, kill processes, edit gateway/profile/port config, delete runtime directories, or re-run the same call with adjusted parameters. (Explicit user-initiated environment setup via forge_environment_setup / forge_config_write is allowed only when directly requested, never as an automatic reaction to a runtime failure.)
 - Starting or stopping a skill requires an explicit user instruction; never do it to verify or unblock something.
 - An Action with an unknown outcome is evidence, not permission: read forge_invocation_read, report, do not resend.
-- A skill with forge_version "2" is launched with dora run, never forge_runtime_start.
+- Launch both Forge 1 and Forge 2 skills through forge_runtime_start (mode: "start" or "run"); never invoke dora/dora1 directly on raw skill dataflow files (forge_runtime_start materializes \${PAOS_SKILL_ROOT}/\${FORGE_RUNTIME_BIN} placeholders, selects dora vs dora1 from forge_version, and waits for Gateway readiness).
 - Offer recovery suggestions only when clearly marked as not executed.`
