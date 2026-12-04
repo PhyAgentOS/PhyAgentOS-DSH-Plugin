@@ -100,6 +100,21 @@ forge stop robot-control-sim
 
 CLI 默认输出 JSON。action/session 的受理不等于执行完成，应通过 DSH/MCP 的 `forge_invocation_read` 查询 invocation，结果未知时不要重复提交动作。详见 [运行 skill](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/usage.md#运行-skill)。
 
+## 查看已安装节点的源码
+
+可以直接问 DSH “当前 profile 的节点对应哪个版本？”或“帮我查看抓取策略的实现”。
+`forge_skill_source` 会列出已安装版本、各 profile 的节点映射、GitHub 提交链接和随包代码。
+传入列表中的文件路径即可读取。旧包需要结合 `SKILL.md` 和注册表记录核对版本。
+
+```sh
+forge skill-source arbitrary-grasp-fx2
+forge skill-source arbitrary-grasp-fx2 nodes/grasp_synthesizer/src/grasp_synthesizer/main.py
+```
+
+源码查询只在需要时触发。开发者可提供 `sources/manifest.yaml` 与 `docs/SOURCE.md`。
+GitHub 节点用 Release 标签和提交锁定版本，获准分发的自研代码随包交付。
+详见[源码索引格式](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/skill-development.md#source-index)。
+
 ## 配置
 
 在 `$DSH_HOME/profiles/web/cordis.patch.yml` 中设置 `forge-skill`（默认 DSH home 为 `~/.dsh`）：

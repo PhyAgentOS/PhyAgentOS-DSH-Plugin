@@ -53,6 +53,7 @@ try {
           'forge repos [query] [--category adapter]',
           'forge repo <id_or_node>',
           'forge docs <name> [file]',
+          'forge skill-source <name> [file]',
           'forge source <artifact_id> [file]',
           'forge node-info <artifact_id>',
           'forge validate <path>',
@@ -232,6 +233,11 @@ try {
     }
     case 'validate': {
       json({ ok: true, ...await operations.validateLocalBundle(requireArg(argv[0], 'validate <path>')) })
+      break
+    }
+    case 'skill-source': {
+      const name = requireArg(argv[0], 'skill-source <name> [file]')
+      json({ ok: true, ...await operations.skillSource(name, argv[1]) })
       break
     }
     case 'source': {
