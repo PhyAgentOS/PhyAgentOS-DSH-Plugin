@@ -193,7 +193,7 @@ export function apply(ctx: Context, config: ForgeSkillConfig = {}): void {
       name: DEVELOPMENT_SKILL_NAME,
       description: DEVELOPMENT_SKILL_DESCRIPTION,
       content: DEVELOPMENT_SKILL_CONTENT,
-      whenToUse: 'Use when creating, modifying, packaging or debugging a forge skill bundle.',
+      whenToUse: 'Use when locating source code, explaining an implementation, creating, modifying, packaging or debugging a forge skill bundle.',
       source: 'runtime',
     })
     ctx.effect(() => disposeDevelopment)

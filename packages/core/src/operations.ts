@@ -35,6 +35,7 @@ import { findRepository, searchRepositories, type RepositoryEntry } from './repo
 import { ForgeRegistryClient, type RegistrySkillSummary } from './registry.js'
 import { SkillRuntimeManager, type RuntimeState } from './runtime.js'
 import { DshProfileStore, type ForgeBackup, type ForgeRowConfig } from './settings.js'
+import { skillSource } from './sources.js'
 import { SkillFileStore, type SkillTree } from './skill-files.js'
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
@@ -328,6 +329,12 @@ export class ForgeOperations {
   /** One repository by id or by a node id it produces. */
   repository(idOrNode: string): RepositoryEntry | undefined {
     return findRepository(idOrNode)
+  }
+
+  async skillSource(name: string, file?: string): Promise<Record<string, unknown>> {
+    const found = await this.find(name)
+    if (!found) throw new ForgeError('FORGE_SKILL_NOT_FOUND', `skill "${name}" is not installed`)
+    return skillSource(found.entry.dir, found.entry.manifest, file)
   }
 
   /** Registry metadata for one locked node, including its source pinning. */

@@ -406,6 +406,23 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
     })),
 
     ctx.tools.register(defineTool({
+      name: 'forge_skill_source',
+      description: 'Locate the installed skill’s pinned GitHub revisions and bundled source files. Omit file to list, or read one listed bundle-relative code file. Read-only.',
+      parameters: {
+        name: { type: 'string', required: true, description: 'Installed skill name' },
+        file: { type: 'string', description: 'Exact path from the returned files list' },
+      },
+      output: objectOutput,
+      async execute(args: { name: string; file?: string }) {
+        try {
+          return { ok: true, ...await ops.skillSource(args.name, args.file) }
+        } catch (error) {
+          return failure(error)
+        }
+      },
+    })),
+
+    ctx.tools.register(defineTool({
       name: 'forge_node_source',
       description: 'Read a source file from the registry-pinned revision of a node artifact (default README.md). Requires the updated registry source pinning; results are cached per commit. Read-only.',
       parameters: {

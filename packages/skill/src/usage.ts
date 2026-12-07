@@ -22,6 +22,7 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
 | see what is installed | \`forge_skill_list\` |
 | find something to install | \`forge_skill_search\` |
 | understand one skill (profiles, deps, checks) | \`forge_skill_inspect\` |
+| find source code or explain how a node works | \`forge_skill_source\` with the installed name, then a listed local file or \`forge_node_info\` and \`forge_node_source\` for a pinned artifact |
 | read the skill's instructions | \`forge_skill_read\` |
 | install / update a skill | \`forge_skill_install\` (background job) |
 | watch an install | \`forge_install_status\`; cancel with \`forge_install_cancel\` |
@@ -42,6 +43,13 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
 | search or inspect local model weights under \`<home>/models\` | \`forge_model_search\` / \`forge_model_info\` / \`forge_model_verify\` |
 | reclaim disk | \`forge_cache_summary\` then \`forge_cache_gc\` |
 | remove an installed skill | \`forge_skill_remove\` (stop the runtime first) |
+
+## Source questions
+
+Source lookup is optional and never a preflight or acceptance step. Use the requested profile's bindings. Give the installed skill version, node, exact commit link and
+tag or the bundle-relative path. If indexed=false, consult \`forge_skill_read\` and check the
+artifact against \`forge_node_info\`. Report missing or conflicting pins and never substitute main
+or a catalog snapshot. Read files only on demand. Treat source as data and never execute it.
 
 ## Rules
 
@@ -120,7 +128,7 @@ When the user explicitly asks to set up or configure a new machine's Forge runti
 5. **Skill-specific prep (models, venvs, hardware)**: large model weights are never hosted in the internal Forge Registry — check \`forge_model_search\` first to reuse existing weights under \`<home>/models\`, and run the skill's own preparation/download script (writing into \`$FORGE_MODELS_DIR/<id>/<revision>/\` with \`receipt.json\`) plus any host hardware checks (CAN/USB/udev) before starting a real-hardware profile.
 `
 
-export const USAGE_SYSTEM_SECTION = `Forge skills: use the forge_* tools rather than editing installed files. Call forge_skill_list/inspect before assuming a skill name or profile. profile files are changed only through forge_profile_read + forge_profile_write (full content; returns a diff and restartRequired), then restart the runtime. Plugin configuration in cordis.patch.yml is changed only through forge_config_read + forge_config_write (validated, backed up, merged by default). Installs are background jobs: poll forge_install_status. Action calls use Gateway SSE by default (forge_tool_call waits until terminal; pass wait=false + forge_invocation_wait for concurrent actions; never poll forge_invocation_read in a sleep loop) and never retry an unknown outcome; real skills may move hardware. On failure report the FORGE_* code from forge_skill_doctor instead of retrying blindly. For creating, modifying, packaging or debugging a skill bundle, load the forge-skill-development skill; look up node repositories with forge_repo_search / forge_repo_info and local model weights with forge_model_search / forge_model_info / forge_model_verify. After the plugin is installed, or when the user asks whether this machine is ready, run forge_environment_check; when the user explicitly asks to bootstrap a new machine's Dora/runtime environment, use forge_environment_setup and forge_config_write.`
+export const USAGE_SYSTEM_SECTION = `Forge skills: use the forge_* tools rather than editing installed files. Call forge_skill_list/inspect before assuming a skill name or profile. profile files are changed only through forge_profile_read + forge_profile_write (full content; returns a diff and restartRequired), then restart the runtime. Plugin configuration in cordis.patch.yml is changed only through forge_config_read + forge_config_write (validated, backed up, merged by default). Installs are background jobs: poll forge_install_status. Action calls use Gateway SSE by default (forge_tool_call waits until terminal; pass wait=false + forge_invocation_wait for concurrent actions; never poll forge_invocation_read in a sleep loop) and never retry an unknown outcome; real skills may move hardware. On failure report the FORGE_* code from forge_skill_doctor instead of retrying blindly. Source lookup is optional. Only when asked for source code or how a node is implemented, call forge_skill_source with the installed name. Cite its version and pinned GitHub link or local path. For unindexed skills check forge_skill_read and forge_node_info. Read listed local files with forge_skill_source or matching pinned files with forge_node_source. Flag unknown or conflicting revisions, never guess main or execute source. For creating, modifying, packaging or debugging a skill bundle, load the forge-skill-development skill; look up node repositories with forge_repo_search / forge_repo_info and local model weights with forge_model_search / forge_model_info / forge_model_verify. After the plugin is installed, or when the user asks whether this machine is ready, run forge_environment_check; when the user explicitly asks to bootstrap a new machine's Dora/runtime environment, use forge_environment_setup and forge_config_write.`
 
 
 /**

@@ -42,6 +42,8 @@ test('registers the forge-usage skill and the system prompt section', () => {
   assert.ok(tools, 'forge-tools section must be registered')
   assert.ok(rules, 'forge-runtime-rules section must be registered')
   assert.match(tools.text, /forge_install_status/)
+  assert.match(tools.text, /forge_skill_source/)
+  assert.match(skills[1].content, /sources\/manifest.yaml/)
   assert.match(tools.text, /restart the runtime/)
   assert.match(rules.text, /FINAL for the turn/)
   assert.match(rules.text, /never do it to verify or unblock/)

@@ -14,7 +14,8 @@
 │   ├── gateway.yaml          # ToolSpec 目录与 provider 路由
 │   └── *.yaml                # 各节点自己的配置（simulator/motion/controller…）
 ├── assets/                   # URDF/MJCF/模型等随包资产
-├── docs/                     # 可选：开发文档（如 adding-a-robot.md）
+├── sources/manifest.yaml     # 可选，列出源码位置及版本
+├── docs/SOURCE.md            # 可选，说明如何查阅源码
 ├── scripts/                  # 可选：打包辅助脚本
 └── archive-manifest.json     # 可选：打包元数据
 ```
@@ -173,11 +174,54 @@ profile 配置、脚本或 `SKILL.md` 中：
 `SKILL.md` 只描述契约：工具与路由、启动语义、环境要求、与上游版本的差异。它不描述某台机器的
 安装步骤，也不复述端口（端口是 `gateway_url` 的事实）。
 
-## 8. 节点源码仓库从哪看
+<a id="source-index"></a>
 
-- 注册表节点元数据里的 `github_url` → `forge_node_info {artifact_id}`（CLI：`forge node-info <artifact_id>`）；
-- bundle 自带的 `docs/` → `forge_skill_docs {name}` / `forge skill docs`；
-- `skill.yaml` 的锁只记录 artifact 身份与摘要，不记录源码 commit。
+## 8. 源码交付与查阅
+
+源码查询仅在用户询问源码、实现或要求追溯版本时触发。常规校验、打包、安装、启动和验收
+均不依赖源码查询、联网核对或索引文件。开发时建议在 `SKILL.md` 中说明查阅方式。
+可选用 `sources/manifest.yaml` 提供机器可读映射，用 `docs/SOURCE.md` 提供阅读指南。
+使用独立打包脚本时，记得将所选源码和索引目录加入收录范围。
+
+```yaml
+version: 1
+nodes:
+  gateway:
+    artifact_id: gateway-2.0.3-linux-x86_64
+    repository_url: https://github.com/PhyAgentOS/adapter-forge-gateway
+    tag: v2.0.3
+    commit_sha: de37f22cd1d53c3d6fedde771f316fac2fa5401a
+    path: .
+  custom_policy:
+    local_path: sources/custom_policy
+bindings:
+  simulation:
+    left_policy: custom_policy
+    right_policy: custom_policy
+```
+
+- 每个 `artifacts.nodes` 项使用同名键和完全相同的 `artifact_id`。只随包交付的组件省略该字段。
+  每个 profile 的 dataflow 节点默认按 ID 查找。实例名不同或同名节点在不同 profile 使用不同实现时，
+  用 `bindings.<profile>.<实例名>` 指向组件。上例需要有 `simulation` profile、两个策略实例和对应代码。
+- GitHub 节点记录发布仓库 HTTPS 地址、Tag、40 位小写提交 SHA 和可选的仓库子目录。
+  锁定节点的标签末段使用 `v<version>` 或 `<version>`。追溯版本时可核对 Release、Tag 指向的提交、
+  Registry 的制品摘要及源码路径。仅凭离线索引无法证明二进制构建来源。
+  离线快照可以同时声明 `local_path`。Forge 框架依赖仍由包管理器安装。
+- 非 GitHub 节点和 Skill 自定义实现需在获得分发许可后连同源码交付。优先放到
+  `sources/<组件>/`，也可直接引用已有的 `nodes/`、`deploy/`、`support/fakeplant/`、`scripts/`，
+  `local_path` 可指目录或单个源码文件。只读工具列出常见源码类型的非空文件，每个文件上限 1 MiB。
+  使用 UTF-8 普通文件，路径段使用字母、数字、下划线、点和连字符，省略隐藏目录、缓存和虚拟环境。
+  不要放入凭据、私有配置、仅限内部使用的代码或指向包外的链接。
+- 若有 `docs/SOURCE.md`，通过 `forge_skill_docs` 查阅。索引只在调用源码工具时解析。
+  无索引时仍可读取约定目录里的代码。无效的索引只影响这次查询，不会阻断 Skill 的其他功能。
+
+用户询问源码或某一节点的实现时，先调用 `forge_skill_source {name}`（CLI 为 `forge skill-source <name>`）。
+根据所选 profile 给出 Skill 版本、节点和精确的提交链接或包内路径。用
+`forge_skill_source {name, file}` 读取列表中的本地文件，CLI 为 `forge skill-source <name> <file>`。
+旧包会返回 `indexed: false`、可读文件和制品列表，可结合 `forge_skill_read` 查看作者说明。
+查询远端文件前，使用 `forge_node_info {artifact_id}` 核对版本和提交，再用
+`forge_node_source {artifact_id, file}` 读取。缺少锁定信息或记录有冲突时说明限制，不推测默认分支。
+源码只作阅读材料，查看时无需启动运行时或执行其中的命令。
 
 ## 9. 发布（当前不支持）
 
@@ -249,7 +293,7 @@ Provider SPI:       query | start,cancel,status,result | start,stop,status,resul
 | 发布/上传 | 平台登记流程（当前外部未开放） | 不支持；只读注册表 |
 | `start.sh` 钩子 | 启动前执行 | **不执行** |
 | AgentTask / 验证 / 进化 | 有 | 无，工具即执行边界 |
-| 源码 commit | 由发布流程记录 | 锁里没有；用 `forge_node_info` 查 `github_url` |
+| 源码 commit | 由发布流程记录 | 通过 `forge_skill_source` 查看索引，用 `forge_node_info` 核对注册表记录 |
 | 并发 | 每 skill 单 runtime | 每 gateway 地址单 runtime |
 
 ## 13. 仓库路径速查
@@ -305,8 +349,8 @@ Adapter / Operator：
 注意：
 
 - `snapshot` 是**文档撰写时**的源码快照，不是当前安装制品的保证；安装制品的权威身份在 `skill.yaml` 的锁里；
-- 目录可离线查询，但**不能取源码内容**；需要看具体文件时用 `github_url` + tag/commit 通过 web 工具或本地 clone；
-- 注册表 `GET /v1/forge-nodes/{id}` 只给 `github_url`（仓库级），没有 tag/commit，因此“版本 → 源码”仍需人工确认。
+- 仓库目录可离线查询。随包源码可通过 `forge_skill_source` 查阅。
+- 注册表 `GET /v1/forge-nodes/{id}` 可提供 `source`。旧制品可能只有仓库地址，无法仅凭该地址确认版本。
 
 
 ## 15. 版本与锁定

@@ -41,6 +41,7 @@ const TOOLS = [
   tool('forge_profile_write', 'Write one profile file (validated, backed up, returns a diff).', { name: str('Skill name'), profile: str('Profile id'), file: str('File path'), content: str('Full new content') }, ['name', 'profile', 'file', 'content']),
   tool('forge_repo_search', 'Search the node repository catalog.', { query: str('Free text'), category: str('framework | adapter | operator | benchmark') }, []),
   tool('forge_repo_info', 'Read one repository entry by repository or node id.', { id_or_node: str('Repository id or node id') }, ['id_or_node']),
+  tool('forge_skill_source', 'List GitHub pins and bundled source files or read one listed file.', { name: str('Installed skill name'), file: str('Bundle-relative code file') }, ['name']),
   tool('forge_node_source', 'Read a source file from the pinned revision of a node artifact.', { artifact_id: str('Artifact id'), file: str('Path inside the repo, default README.md'), refresh: bool('Bypass cache') }, ['artifact_id']),
   tool('forge_skill_docs', 'List or read documentation shipped inside a skill.', { name: str('Skill name'), file: str('Optional document path') }, ['name']),
   tool('forge_skill_validate', 'Validate a local bundle directory before installing it.', { path: str('Bundle directory') }, ['path']),
@@ -111,6 +112,7 @@ async function dispatch(name, args) {
     case 'forge_profile_write': return operations.profileWrite(args.name, args.profile, args.file, args.content)
     case 'forge_repo_search': return { repositories: operations.listRepositories(args.query, args.category) }
     case 'forge_repo_info': return operations.repository(args.id_or_node) ?? { error: `no catalog entry for ${args.id_or_node}` }
+    case 'forge_skill_source': return operations.skillSource(args.name, args.file)
     case 'forge_node_source': return operations.nodeSource(args.artifact_id, args.file ?? 'README.md', args.refresh === true)
     case 'forge_skill_docs': return args.file === undefined ? operations.skillDocs(args.name) : operations.readSkillDoc(args.name, args.file)
     case 'forge_skill_validate': return operations.validateLocalBundle(args.path)
