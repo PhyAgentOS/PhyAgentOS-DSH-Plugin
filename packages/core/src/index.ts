@@ -103,6 +103,17 @@ export type { ProfileFile, SkillProfileTree, SkillTree } from './skill-files.js'
 export { SkillRuntimeManager } from './runtime.js'
 export type { PreflightResult, RuntimeCheck, RuntimeManagerOptions, RuntimeState } from './runtime.js'
 export {
+  DORA_COORDINATOR_ADDR_ENV,
+  DORA_ZENOH_MULTICAST_ENV,
+  detectLocalDora1Daemons,
+  formatZenohMulticastDaemonWarning,
+  isRemoteCoordinatorAddr,
+  isZenohMulticastDisabledValue,
+  isZenohMulticastEnabled,
+  resolveZenohMulticastEnv,
+} from './zenoh.js'
+export type { LocalDora1DaemonDetector, LocalDora1DaemonInfo } from './zenoh.js'
+export {
   DEFAULT_WAIT_TIMEOUT_MS,
   ForgeToolClient,
   TERMINAL_INVOCATION_PHASES,

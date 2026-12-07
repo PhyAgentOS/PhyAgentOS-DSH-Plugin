@@ -541,7 +541,7 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
 
     ctx.tools.register(defineTool({
       name: 'forge_environment_setup',
-      description: 'Bootstrap Forge base runtime dependencies on a new or incomplete machine: ensures <home>/{skills,models,support/bin,runtime}, installs pinned Forge 1 dora (0.4.1) and Forge 2 dora1 (1.0.1) into isolated venvs under <home>/support/ (or copies provided local binaries), optionally updates cordis.patch.yml, and re-runs forge_environment_check. Existing healthy binaries are kept unless force=true. Pass dry_run=true to preview the plan without changes.',
+      description: 'Bootstrap Forge base runtime dependencies on a new or incomplete machine: ensures <home>/{skills,models,support/bin,runtime}, installs pinned Forge 1 dora (0.4.1) and Forge 2 dora1 (1.2.0) into isolated venvs under <home>/support/ (or copies provided local binaries), optionally updates cordis.patch.yml, and re-runs forge_environment_check. Existing healthy binaries are kept unless force=true. Pass dry_run=true to preview the plan without changes.',
       parameters: {
         dry_run: { type: 'boolean', description: 'Preview the setup plan without creating directories or installing packages' },
         components: {
@@ -550,7 +550,7 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
           description: 'Optional subset of components to set up; default is directories, dora, dora1 (plus profileConfig if write_profile_config=true)',
         },
         dora_version: { type: 'string', description: 'Forge 1 dora-rs-cli version (default 0.4.1)' },
-        dora1_version: { type: 'string', description: 'Forge 2 dora-rs-cli version (default 1.0.1)' },
+        dora1_version: { type: 'string', description: 'Forge 2 dora-rs-cli version (default 1.2.0)' },
         dora_binary_path: { type: 'string', description: 'Optional local Forge 1 dora executable to install instead of downloading' },
         dora1_binary_path: { type: 'string', description: 'Optional local Forge 2 dora1 executable to install instead of downloading' },
         python: { type: 'string', description: 'Optional Python interpreter or version (e.g. 3.12 or python3.12)' },

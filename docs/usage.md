@@ -54,7 +54,7 @@ pnpm dsh web
    > “我刚装好 Forge 插件，帮我检查一下这台机器能不能跑 Forge，看看还缺什么。”
 2. **预览并安装双代 Dora 与标准目录**：
    > “帮我预览一下 Forge 初始环境的安装计划（先不要改磁盘）。”
-   > “确认，帮我把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.0.1` 装到 `~/.dsh/forge/support/`，装完再检查一遍。”
+   > “确认，帮我把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.2.0` 装到 `~/.dsh/forge/support/`，装完再检查一遍。”
    > （国内网络可补充：“请使用 PyPI 镜像 `https://pypi.tuna.tsinghua.edu.cn/simple`”；离线机可直接指定本机已有二进制路径。）
 3. **按需调整插件配置**（自动合并、校验并保留备份，随时可回滚）：
    > “查看当前 `web` profile 下 Forge 的配置；把模型目录 `models.root` 设置为 `/data/forge-models`。”
@@ -72,7 +72,7 @@ pnpm dsh web
 | 安装 | 安装 robot-control-sim 及节点，持续查询安装进度。 | `forge_skill_install`、`forge_install_status` |
 | 查看与检查 | 查看 robot-control-sim 的 profile、依赖和文档，诊断 mujoco-piper。 | `forge_skill_inspect`、`forge_skill_docs`、`forge_skill_doctor` |
 | 环境体检 | 刚装完插件，检查这台机器能不能跑：dora/dora1、Node、Python、数据根、模型目录、磁盘、registry、端口。 | `forge_environment_check` |
-| 新机环境初始化 | 在新机器一键安装 Forge 1 `dora 0.4.1` 与 Forge 2 `dora1 1.0.1` 到 `~/.dsh/forge/support/` 并自检。 | `forge_environment_setup` |
+| 新机环境初始化 | 在新机器一键安装 Forge 1 `dora 0.4.1` 与 Forge 2 `dora1 1.2.0` 到 `~/.dsh/forge/support/` 并自检。 | `forge_environment_setup` |
 | 插件配置读写 | 查看或安全修改 `cordis.patch.yml` 中的 `forge-skill` 配置（带校验与自动备份/回滚）。 | `forge_config_read`、`forge_config_write`、`forge_config_restore` |
 | 本地模型检索 | 查找本机 `~/.dsh/forge/models` 下已安装的模型权重、引用关系并校验 SHA256。 | `forge_model_search`、`forge_model_info`、`forge_model_verify` |
 | 启动 | 检查通过后启动 robot-control-sim / mujoco-piper，并确认就绪状态。 | `forge_runtime_start`、`forge_runtime_status` |

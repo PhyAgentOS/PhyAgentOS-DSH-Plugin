@@ -56,6 +56,10 @@ export const PAGE_HTML = String.raw`<!doctype html>
       </div>
       <div class="row">
         <div class="field"><label>runtime.dora</label><input type="text" id="cfg-dora" placeholder="留空 = dora（PATH）"></div>
+        <div class="field"><label>runtime.dora1</label><input type="text" id="cfg-dora1" placeholder="留空 = dora1（Forge 2）"></div>
+        <div class="field"><label>runtime.zenohMulticast</label><select id="cfg-zenohMulticast"><option value="false">false（默认关闭，隔离局域网组播）</option><option value="true">true（开启局域网组播发现）</option></select></div>
+      </div>
+      <div class="row">
         <div class="field"><label>runtime.startTimeoutMs</label><input type="number" id="cfg-startTimeout" min="0" step="1000"></div>
         <div class="field"><label>gateway.callTimeoutMs</label><input type="number" id="cfg-callTimeout" min="0" step="1000"></div>
       </div>
@@ -125,6 +129,8 @@ export const PAGE_HTML = String.raw`<!doctype html>
     $('cfg-home').value = c.home || '';
     $('cfg-registry').value = (c.registry && c.registry.url) || '';
     $('cfg-dora').value = (c.runtime && c.runtime.dora) || '';
+    $('cfg-dora1').value = (c.runtime && c.runtime.dora1) || '';
+    $('cfg-zenohMulticast').value = (c.runtime && c.runtime.zenohMulticast === true) ? 'true' : 'false';
     $('cfg-startTimeout').value = (c.runtime && c.runtime.startTimeoutMs) || 120000;
     $('cfg-callTimeout').value = (c.gateway && c.gateway.callTimeoutMs) || 15000;
     $('cfg-roots').value = (c.skills && c.skills.roots) ? c.skills.roots.join(', ') : '';
@@ -141,7 +147,12 @@ export const PAGE_HTML = String.raw`<!doctype html>
     var config = {
       home: $('cfg-home').value,
       registry: { url: $('cfg-registry').value },
-      runtime: { dora: $('cfg-dora').value, startTimeoutMs: Number($('cfg-startTimeout').value) },
+      runtime: {
+        dora: $('cfg-dora').value,
+        dora1: $('cfg-dora1').value,
+        startTimeoutMs: Number($('cfg-startTimeout').value),
+        zenohMulticast: $('cfg-zenohMulticast').value === 'true'
+      },
       gateway: { callTimeoutMs: Number($('cfg-callTimeout').value) },
       skills: {
         roots: $('cfg-roots').value.split(',').map(function (s) { return s.trim(); }).filter(Boolean),

@@ -52,6 +52,9 @@ export async function diagnoseSkill(options: DiagnoseOptions): Promise<Diagnosis
       status: runtime.status === 'healthy' ? 'pass' : runtime.status === 'failed' ? 'fail' : 'warn',
       detail: `${runtime.status} (${runtime.profile}, flow ${runtime.flow})`,
     })
+    for (const warning of runtime.warnings ?? []) {
+      checks.push({ id: 'runtime.zenoh_multicast', status: 'warn', detail: warning })
+    }
     if (runtime.status === 'healthy') {
       const client = new ForgeToolClient(runtime.gatewayUrl)
       try {

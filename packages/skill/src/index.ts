@@ -50,6 +50,7 @@ export interface ForgeSkillConfig {
     readonly dora?: string
     readonly dora1?: string
     readonly startTimeoutMs?: number
+    readonly zenohMulticast?: boolean
   }
   readonly gateway?: {
     readonly callTimeoutMs?: number
@@ -92,6 +93,7 @@ export const Config = z.object({
     dora: z.string().default(''),
     dora1: z.string().default(''),
     startTimeoutMs: z.number().default(120000),
+    zenohMulticast: z.boolean().default(false),
   }),
   gateway: z.object({
     callTimeoutMs: z.number().default(15000),
@@ -150,6 +152,7 @@ export function apply(ctx: Context, config: ForgeSkillConfig = {}): void {
     dora: config.runtime?.dora === undefined || config.runtime.dora.length === 0 ? undefined : config.runtime.dora,
     dora1: config.runtime?.dora1 === undefined || config.runtime.dora1.length === 0 ? undefined : config.runtime.dora1,
     startTimeoutMs: config.runtime?.startTimeoutMs,
+    zenohMulticast: config.runtime?.zenohMulticast,
     callTimeoutMs: config.gateway?.callTimeoutMs,
     events: config.logs?.events !== false,
     onCatalogChange: () => invalidate(),

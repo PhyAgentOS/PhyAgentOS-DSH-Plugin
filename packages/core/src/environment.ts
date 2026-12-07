@@ -7,6 +7,14 @@ import { promisify } from 'node:util'
 
 import { ModelStore } from './models.js'
 import { resolveForgeModelsRoot } from './paths.js'
+import {
+  DORA_ZENOH_MULTICAST_ENV,
+  detectLocalDora1Daemons,
+  formatZenohMulticastDaemonWarning,
+  isZenohMulticastEnabled,
+  resolveZenohMulticastEnv,
+  type LocalDora1DaemonDetector,
+} from './zenoh.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -39,6 +47,7 @@ export const EnvironmentCode = {
   doraVersion: 'FORGE_ENV_DORA_VERSION',
   dora1Missing: 'FORGE_ENV_DORA1_MISSING',
   dora1Version: 'FORGE_ENV_DORA1_VERSION',
+  dora1ZenohMulticast: 'FORGE_ENV_DORA1_ZENOH_MULTICAST',
   pythonMissing: 'FORGE_ENV_PYTHON_MISSING',
   pythonVersion: 'FORGE_ENV_PYTHON_VERSION',
   homeUnwritable: 'FORGE_ENV_HOME_UNWRITABLE',
@@ -142,6 +151,10 @@ export interface EnvironmentCheckOptions {
   readonly offline?: boolean | undefined
   /** Write the JSON report under `<home>/runtime/reports`; defaults to true. */
   readonly writeReport?: boolean | undefined
+  /** Whether Forge 2 (`dora1`) enables Zenoh multicast scouting (default `false`). */
+  readonly zenohMulticast?: boolean | undefined
+  /** Injectable local `dora1 daemon` inspector for tests. */
+  readonly detectDora1Daemons?: LocalDora1DaemonDetector | undefined
   readonly exec?: EnvironmentExec | undefined
   readonly fetch?: typeof fetch | undefined
 }
@@ -277,6 +290,38 @@ export async function checkEnvironment(options: EnvironmentCheckOptions): Promis
     })
   } else {
     push({ id: 'dora1', status: 'pass', detail: `dora-cli ${formatVersion(dora1Version)} (${dora1})` })
+  }
+
+  // ---- dora1 zenoh multicast isolation ----------------------------------
+  const resolvedMulticast = resolveZenohMulticastEnv(options.zenohMulticast, env)
+  const multicastEnabled = isZenohMulticastEnabled(options.zenohMulticast, env)
+  if (multicastEnabled) {
+    push({
+      id: 'dora1.zenoh_multicast',
+      status: 'pass',
+      detail: `Zenoh multicast scouting explicitly enabled (${DORA_ZENOH_MULTICAST_ENV}=${resolvedMulticast})`,
+    })
+  } else {
+    const detect = options.detectDora1Daemons ?? detectLocalDora1Daemons
+    const daemons = await detect().catch(() => [])
+    const exposed = daemons.filter(daemon => !daemon.multicastDisabled)
+    if (exposed.length > 0) {
+      push({
+        id: 'dora1.zenoh_multicast',
+        status: 'warn',
+        code: EnvironmentCode.dora1ZenohMulticast,
+        detail: formatZenohMulticastDaemonWarning(exposed, dora1),
+        hint: `run \`${dora1} destroy && ${DORA_ZENOH_MULTICAST_ENV}=off ${dora1} up\` (or set runtime.zenohMulticast=true if LAN multicast scouting is intended)`,
+      })
+    } else {
+      push({
+        id: 'dora1.zenoh_multicast',
+        status: 'pass',
+        detail: daemons.length > 0
+          ? `Zenoh multicast disabled (${DORA_ZENOH_MULTICAST_ENV}=${resolvedMulticast}); ${daemons.length} local dora1 daemon(s) isolated`
+          : `Zenoh multicast disabled by default (${DORA_ZENOH_MULTICAST_ENV}=${resolvedMulticast})`,
+      })
+    }
   }
 
   // ---- python -----------------------------------------------------------

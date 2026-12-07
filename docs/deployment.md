@@ -25,10 +25,10 @@ DSH 会调用 `forge_environment_check`（只读），逐项检查平台、Node.
 | 场景 | 直接在 DSH 中说 | 实际行为（`forge_environment_setup`） |
 | --- | --- | --- |
 | **先预览再安装（推荐）** | “帮我预览一下 Forge 初始环境的安装计划，先不要改动磁盘。” | `dry_run: true`：只探测 `uv`/Python 与现有 `dora`，返回精确执行计划 |
-| **标准一键安装** | “确认，帮我初始化 Forge 初始环境：创建目录并把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.0.1` 装到 `~/.dsh/forge/support/`，装完再体检一次。” | 自动建好 `<home>/{skills,models,models/cache,support/bin,runtime}`，优先用 `uv`（回退 `python3 -m venv`）建隔离 `dora-venv`/`dora1-venv` 并软链到 `support/bin/{dora,dora1}`，随后自动复检 |
+| **标准一键安装** | “确认，帮我初始化 Forge 初始环境：创建目录并把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.2.0` 装到 `~/.dsh/forge/support/`，装完再体检一次。” | 自动建好 `<home>/{skills,models,models/cache,support/bin,runtime}`，优先用 `uv`（回退 `python3 -m venv`）建隔离 `dora-venv`/`dora1-venv` 并软链到 `support/bin/{dora,dora1}`，随后自动复检 |
 | **国内网络 / PyPI 镜像** | “请用清华 PyPI 镜像 `https://pypi.tuna.tsinghua.edu.cn/simple` 帮我安装 Forge 的 `dora` 和 `dora1` 运行时，装完验证。” | 通过 `index_url` 从指定镜像安装，避免 PyPI 超时 |
 | **离线机 / 复用本地二进制** | “这台机器离线，请用 `/opt/bin/dora`（0.4.1）和 `/opt/bin/dora1`（1.0.1）帮我配好 Forge 运行时，并跳过在线 registry 检查。” | 通过 `dora_binary_path` / `dora1_binary_path` + `offline: true` 校验版本后安装到 `support/bin/` |
-| **仅补装或强制重装某一代** | “本机 Forge 2 的 `dora1` 版本不对，请强制重装 `dora1 1.0.1`。” | 通过 `components: ["dora1"]` + `force: true` 仅重装指定项；健康项默认保持 `kept` |
+| **仅补装或强制重装某一代** | “本机 Forge 2 的 `dora1` 版本不对，请强制重装 `dora1 1.2.0`。” | 通过 `components: ["dora1"]` + `force: true` 仅重装指定项；健康项默认保持 `kept` |
 
 > `<home>/support/bin/{dora,dora1}` 会被 Forge 自动发现，默认**不需要**修改全局 `PATH`，也不必改写 `cordis.patch.yml`。
 
@@ -60,7 +60,8 @@ DSH 会调用 `forge_environment_check`（只读），逐项检查平台、Node.
 | 平台 | `linux/x64`（节点制品按平台/架构发布；其他平台只告警） | `FORGE_ENV_PLATFORM_UNSUPPORTED` |
 | Node.js | ≥ 22（本机 `v24.22.1`） | `FORGE_ENV_NODE_VERSION` |
 | Forge 1 dora | `dora-cli 0.4.x`（基线 0.4.1） | `FORGE_ENV_DORA_MISSING` / `FORGE_ENV_DORA_VERSION` |
-| Forge 2 dora1 | `dora-cli >=1.0.1,<2` | `FORGE_ENV_DORA1_MISSING` / `FORGE_ENV_DORA1_VERSION` |
+| Forge 2 dora1 | `dora-cli >=1.0.1,<2`（默认安装 `1.2.0`） | `FORGE_ENV_DORA1_MISSING` / `FORGE_ENV_DORA1_VERSION` |
+| Forge 2 Zenoh 组播隔离 | 默认 `DORA_ZENOH_MULTICAST=off`，若已有未关组播的本地 `dora1 daemon` 则告警 | `FORGE_ENV_DORA1_ZENOH_MULTICAST` |
 | Python | ≥ 3.10（仅 Forge 2 源码节点需要；缺失只告警） | `FORGE_ENV_PYTHON_MISSING` / `FORGE_ENV_PYTHON_VERSION` |
 | 数据根 | `<home>` 可写（默认 `~/.dsh/forge`） | `FORGE_ENV_HOME_UNWRITABLE` |
 | 模型目录 | `<home>/models`（或 `models.root` / `DSH_FORGE_MODELS`）可读、无损坏 `receipt.json` | —（异常时告警） |
@@ -107,7 +108,8 @@ DSH 的"插件配置"不是插件目录里的配置文件，也不是设置界�
 | `registry.token` | `''` | 显式 Bearer token；优先使用环境变量，避免把真实密钥写入配置仓库 |
 | `registry.tokenEnv` | `''` → `DSH_FORGE_REGISTRY_TOKEN` | 读取 token 的宿主环境变量名 |
 | `runtime.dora` | `''` → `$DSH_FORGE_DORA` → `dora` | Forge 1 的 Dora CLI（0.4.1） |
-| `runtime.dora1` | `''` → `$DSH_FORGE_DORA1` → `dora1` | Forge 2 的 Dora CLI（1.0.1，`dora run`） |
+| `runtime.dora1` | `''` → `$DSH_FORGE_DORA1` → `dora1` | Forge 2 的 Dora CLI（默认安装 `1.2.0`，兼容 `>=1.0.1,<2`） |
+| `runtime.zenohMulticast` | `false`（宿主显式设置 `DORA_ZENOH_MULTICAST` 时优先） | 是否开启 Forge 2 Zenoh 局域网组播发现；默认关闭以防 LAN 自动互联串流，且不影响 `deploy.machine` / `DORA_COORDINATOR_ADDR` 显式跨机通信 |
 | `runtime.startTimeoutMs` | `120000` | 等 Gateway 就绪的上限 |
 | `gateway.callTimeoutMs` | `15000` | Tool API 调用超时，会被网关上限截到 20000 |
 | `gateway.dynamic` | `off` | `off`/`whitelist`/`all`：按 ToolSpec 注册类型化工具 |
