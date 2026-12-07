@@ -50,6 +50,7 @@ test('mcp server answers initialize, tools/list and tools/call', async () => {
     assert.equal(responses.length, 3)
     assert.equal(responses[0].result.serverInfo.name, 'forge-mcp')
     assert.ok(responses[1].result.tools.length >= 20)
+    assert.ok(responses[1].result.tools.some(tool => tool.name === 'forge_skill_source'))
     const payload = JSON.parse(responses[2].result.content[0].text)
     assert.deepEqual(payload.skills, [])
   } finally {

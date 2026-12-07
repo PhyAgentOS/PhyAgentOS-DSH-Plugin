@@ -100,6 +100,21 @@ forge stop robot-control-sim
 
 CLI output is JSON. Action/session acceptance is not completion: use `forge_invocation_read` in DSH/MCP to check an invocation; do not repeat an action with an unknown result. See [workflow details](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/usage_en.md#run-a-skill).
 
+## Find the source of an installed node
+
+Ask DSH “Which revision implements this node for my profile?” or “Show the implementation of this policy.”
+`forge_skill_source` lists the installed version, per-profile mappings, GitHub commit links and bundled code.
+Pass a listed file to read it. For older skills, check `SKILL.md` and the registry pins before citing a revision.
+
+```sh
+forge skill-source arbitrary-grasp-fx2
+forge skill-source arbitrary-grasp-fx2 nodes/grasp_synthesizer/src/grasp_synthesizer/main.py
+```
+
+Source lookup is optional and runs only on request. Authors can add `sources/manifest.yaml` and `docs/SOURCE.md`.
+Pin GitHub releases by tag and commit. Ship authorized custom code in the bundle.
+See the [source index format](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/skill-development.md#source-index).
+
 ## Configuration
 
 Set the `forge-skill` row in `$DSH_HOME/profiles/web/cordis.patch.yml` (default home: `~/.dsh`):
