@@ -48,10 +48,10 @@ const TOOLS = [
   tool('forge_skill_doctor', 'Diagnose one skill.', { name: str('Skill name'), profile: str('Optional profile id') }, ['name']),
   tool('forge_doctor_report', 'Write a JSON diagnostics report for installed skills.', { name: str('Optional skill name') }, []),
   tool('forge_environment_check', 'Check the local base environment for Forge: dora/dora1, Node, Python, data root, disk, registry, gateway ports.', { offline: bool('Skip the registry probe') }, []),
-  tool('forge_environment_setup', 'Bootstrap Forge base runtime dependencies (directories, pinned Forge 1 dora 0.4.1 & Forge 2 dora1 1.0.1 under <home>/support/, optional cordis.patch.yml update) and verify.', {
+  tool('forge_environment_setup', 'Bootstrap Forge base runtime dependencies (directories, pinned Forge 1 dora 0.4.1 & Forge 2 dora1 1.2.0 under <home>/support/, optional cordis.patch.yml update) and verify.', {
     dry_run: bool('Preview plan without changing disk'),
     dora_version: str('Forge 1 dora-rs-cli version (default 0.4.1)'),
-    dora1_version: str('Forge 2 dora-rs-cli version (default 1.0.1)'),
+    dora1_version: str('Forge 2 dora-rs-cli version (default 1.2.0)'),
     dora_binary_path: str('Optional local Forge 1 dora executable'),
     dora1_binary_path: str('Optional local Forge 2 dora1 executable'),
     python: str('Optional Python interpreter or version'),

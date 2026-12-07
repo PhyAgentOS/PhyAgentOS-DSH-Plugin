@@ -18,7 +18,7 @@ const execFileAsync = promisify(execFile)
 /** Default pinned Forge 1 Dora CLI version (`dora-rs-cli` on PyPI). */
 export const DEFAULT_DORA_VERSION = '0.4.1'
 /** Default pinned Forge 2 Dora CLI version (`dora-rs-cli` on PyPI). */
-export const DEFAULT_DORA1_VERSION = '1.0.1'
+export const DEFAULT_DORA1_VERSION = '1.2.0'
 
 export type BootstrapComponent = 'directories' | 'dora' | 'dora1' | 'profileConfig'
 
@@ -50,7 +50,7 @@ export interface BootstrapOptions {
   readonly components?: readonly BootstrapComponent[] | undefined
   /** Forge 1 `dora-rs-cli` version to install when missing (default `0.4.1`). */
   readonly doraVersion?: string | undefined
-  /** Forge 2 `dora-rs-cli` version to install when missing (default `1.0.1`). */
+  /** Forge 2 `dora-rs-cli` version to install when missing (default `1.2.0`). */
   readonly dora1Version?: string | undefined
   /** Optional local executable to install as `<home>/support/bin/dora` instead of downloading. */
   readonly doraBinaryPath?: string | undefined
@@ -114,7 +114,7 @@ interface InstallerTool {
 /**
  * Deterministically prepare a machine's Forge base runtime environment under `<home>`.
  *
- * Installs pinned Forge 1 (`dora` 0.4.1) and Forge 2 (`dora1` 1.0.1) CLIs into isolated
+ * Installs pinned Forge 1 (`dora` 0.4.1) and Forge 2 (`dora1` 1.2.0) CLIs into isolated
  * environments under `<home>/support/` and links them at `<home>/support/bin/{dora,dora1}`
  * so `SkillRuntimeManager` and `checkEnvironment` auto-discover them without touching the
  * global PATH. Supports `dryRun` planning, local binary installation, PyPI mirror override,

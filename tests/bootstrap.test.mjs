@@ -116,7 +116,7 @@ test('bootstrapEnvironment dryRun plans uv install without mutating disk', async
   assert.equal(calls.length, 1) // only `uv --version` probe
 })
 
-test('bootstrapEnvironment installs dora 0.4.1 & dora1 1.0.1, updates cordis.patch.yml, verifies, and keeps on second run', async () => {
+test('bootstrapEnvironment installs dora 0.4.1 & dora1 1.2.0, updates cordis.patch.yml, verifies, and keeps on second run', async () => {
   const { home, profilesRoot } = await tempWorkspace()
   const { exec } = makeFakeExec({ hasUv: true })
 
@@ -134,7 +134,7 @@ test('bootstrapEnvironment installs dora 0.4.1 & dora1 1.0.1, updates cordis.pat
   assert.equal(first.dora.status, 'installed')
   assert.equal(first.dora.version, '0.4.1')
   assert.equal(first.dora1.status, 'installed')
-  assert.equal(first.dora1.version, '1.0.1')
+  assert.equal(first.dora1.version, '1.2.0')
   assert.equal(existsSync(join(home, 'support', 'bin', 'dora')), true)
   assert.equal(existsSync(join(home, 'support', 'bin', 'dora1')), true)
   assert.equal(existsSync(join(home, 'models', 'cache')), true)
@@ -175,7 +175,7 @@ test('bootstrapEnvironment falls back to python -m venv when uv is unavailable',
   assert.equal(result.installer, 'python')
   assert.equal(result.dora.status, 'skipped')
   assert.equal(result.dora1.status, 'installed')
-  assert.equal(result.dora1.version, '1.0.1')
+  assert.equal(result.dora1.version, '1.2.0')
   assert.match(result.steps.find(step => step.id === 'dora1')?.command ?? '', /-m venv/)
   assert.match(result.steps.find(step => step.id === 'dora1')?.command ?? '', /--index-url https:\/\/mirrors\.aliyun\.com\/pypi\/simple/)
 })

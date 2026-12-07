@@ -19,6 +19,16 @@ import { ModelStore } from './models.js'
 import { forgePaths, type ForgePaths } from './paths.js'
 import { NodeStore } from './nodes.js'
 import type { ForgeRegistryClient } from './registry.js'
+import {
+  DORA_COORDINATOR_ADDR_ENV,
+  DORA_ZENOH_MULTICAST_ENV,
+  detectLocalDora1Daemons,
+  formatZenohMulticastDaemonWarning,
+  isRemoteCoordinatorAddr,
+  isZenohMulticastEnabled,
+  resolveZenohMulticastEnv,
+  type LocalDora1DaemonDetector,
+} from './zenoh.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -42,6 +52,8 @@ export interface RuntimeState {
   pid?: number
   status: 'starting' | 'healthy' | 'failed' | 'stopped'
   error?: string
+  /** Non-fatal runtime advisories surfaced on start (e.g. pre-existing multicast daemon). */
+  warnings?: readonly string[]
 }
 
 /** One runtime-level check. */
@@ -62,10 +74,21 @@ export interface RuntimeManagerOptions {
   readonly registry: ForgeRegistryClient
   /** Forge 1 dora CLI (default 0.4.1): path or command name. */
   readonly dora?: string | undefined
-  /** Forge 2 dora CLI (default 1.0.1): path or command name. */
+  /** Forge 2 dora CLI (default 1.2.0): path or command name. */
   readonly dora1?: string | undefined
   readonly startTimeoutMs?: number
   readonly pollIntervalMs?: number
+  /**
+   * Whether Forge 2 (`dora1`) enables Zenoh UDP multicast scouting (default `false`).
+   *
+   * When `false`, the plugin injects `DORA_ZENOH_MULTICAST=off` into Forge 2 `dora1`
+   * process environments (unless overridden by host `process.env.DORA_ZENOH_MULTICAST`),
+   * leaving `DORA_ZENOH_LISTEN` unset so single-machine binds loopback automatically
+   * while cross-machine `DORA_COORDINATOR_ADDR` setups still work without multicast.
+   */
+  readonly zenohMulticast?: boolean | undefined
+  /** Injectable local `dora1 daemon` inspector for tests. */
+  readonly detectDora1Daemons?: LocalDora1DaemonDetector | undefined
 }
 
 /**
@@ -327,12 +350,17 @@ export class SkillRuntimeManager {
 
     try {
       if (launch === 'run') {
-        state.pid = await this.spawnRun(dora, entry, profile, flow, envDir, modelEnv)
+        state.pid = await this.spawnRun(dora, entry, profile, flow, envDir, modelEnv, forgeVersion)
       } else {
-        await this.ensureCoordinator(dora, envDir)
+        const warning = await this.ensureCoordinator(dora, envDir, forgeVersion)
+        if (warning !== undefined) state.warnings = [warning]
         await execFileAsync(dora, [
           'start', join(envDir, 'launch', profile.dataflow), '--name', flow, '--detach',
-        ], { cwd: join(envDir, 'launch', dirname(profile.dataflow)), env: this.flowEnv(entry, profile, envDir, modelEnv), timeout: 60000 })
+        ], {
+          cwd: join(envDir, 'launch', dirname(profile.dataflow)),
+          env: this.doraProcessEnv(forgeVersion, this.flowEnv(entry, profile, envDir, modelEnv)),
+          timeout: 60000,
+        })
       }
 
       await this.waitForGateway(gatewayUrl, profile.startupTimeoutS)
@@ -357,6 +385,7 @@ export class SkillRuntimeManager {
     flow: string,
     envDir: string,
     modelEnv: Readonly<Record<string, string>> = {},
+    forgeVersion: string = DEFAULT_FORGE_VERSION,
   ): Promise<number> {
     const dataflow = join(envDir, 'launch', profile.dataflow)
     await mkdir(this.paths.logs, { recursive: true })
@@ -365,7 +394,7 @@ export class SkillRuntimeManager {
     try {
       const child = spawn(dora, ['run', dataflow], {
         cwd: dirname(dataflow),
-        env: this.flowEnv(entry, profile, envDir, modelEnv),
+        env: this.doraProcessEnv(forgeVersion, this.flowEnv(entry, profile, envDir, modelEnv)),
         detached: true,
         stdio: ['ignore', fd, fd],
       })
@@ -517,19 +546,65 @@ export class SkillRuntimeManager {
     }
   }
 
-  private async ensureCoordinator(dora: string, envDir: string): Promise<void> {
-    if (await coordinatorReady(dora)) return
+  /**
+   * Build the host process environment for Forge 1 / Forge 2 Dora CLI invocations.
+   *
+   * For Forge 2 (`dora1`), injects `DORA_ZENOH_MULTICAST` (default `'off'`, respecting
+   * explicit host `process.env.DORA_ZENOH_MULTICAST` > `runtime.zenohMulticast` > `'off'`).
+   * Never placed into `dataflow.yaml` node `env:`, which Dora 1.x rejects as a reserved
+   * control-plane variable. `DORA_ZENOH_LISTEN` is intentionally left unset so single-host
+   * daemons bind loopback while cross-machine `DORA_COORDINATOR_ADDR` setups derive their
+   * routable LAN/VPN address automatically.
+   */
+  private doraProcessEnv(forgeVersion: string, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    if (forgeVersion !== '2') return baseEnv
+    return {
+      ...baseEnv,
+      [DORA_ZENOH_MULTICAST_ENV]: resolveZenohMulticastEnv(this.options.zenohMulticast, baseEnv),
+    }
+  }
+
+  private async ensureCoordinator(
+    dora: string,
+    envDir: string,
+    forgeVersion: string = DEFAULT_FORGE_VERSION,
+  ): Promise<string | undefined> {
+    const doraEnv = this.doraProcessEnv(forgeVersion, { ...process.env })
+    if (await coordinatorReady(dora, doraEnv)) {
+      if (forgeVersion === '2' && !isZenohMulticastEnabled(this.options.zenohMulticast, doraEnv)) {
+        const detect = this.options.detectDora1Daemons ?? detectLocalDora1Daemons
+        const daemons = await detect().catch(() => [])
+        const exposed = daemons.filter(daemon => !daemon.multicastDisabled)
+        if (exposed.length > 0) {
+          return formatZenohMulticastDaemonWarning(exposed, dora)
+        }
+      }
+      return undefined
+    }
+    const remoteCoordinator = doraEnv[DORA_COORDINATOR_ADDR_ENV]
+    if (isRemoteCoordinatorAddr(remoteCoordinator)) {
+      throw new ForgeError(
+        'FORGE_DORA_MISSING',
+        `remote dora coordinator at ${remoteCoordinator} (${DORA_COORDINATOR_ADDR_ENV}) is not reachable; `
+        + `refusing to spawn an isolated local \`${dora} up\`. Start the remote coordinator and its daemons first.`,
+      )
+    }
     await mkdir(this.paths.logs, { recursive: true })
     const fd = openSync(join(this.paths.logs, 'dora-coordinator.log'), 'a')
     try {
-      const child = spawn(dora, ['up'], { cwd: envDir, detached: true, stdio: ['ignore', fd, fd] })
+      const child = spawn(dora, ['up'], {
+        cwd: envDir,
+        env: doraEnv,
+        detached: true,
+        stdio: ['ignore', fd, fd],
+      })
       child.unref()
     } finally {
       closeSync(fd)
     }
     const deadline = Date.now() + 15000
     while (Date.now() < deadline) {
-      if (await coordinatorReady(dora)) return
+      if (await coordinatorReady(dora, doraEnv)) return undefined
       await new Promise(resolveWait => setTimeout(resolveWait, 250))
     }
     throw new ForgeError('FORGE_DORA_MISSING', 'dora coordinator did not become ready')
@@ -738,9 +813,9 @@ async function injectDataflowEnv(path: string, env: Readonly<Record<string, stri
 }
 
 /** A coordinator is ready when `dora list` succeeds (works for 0.4.x and 1.x). */
-async function coordinatorReady(dora: string): Promise<boolean> {
+async function coordinatorReady(dora: string, env?: NodeJS.ProcessEnv): Promise<boolean> {
   try {
-    await execFileAsync(dora, ['list'], { timeout: 5000 })
+    await execFileAsync(dora, ['list'], { env, timeout: 5000 })
     return true
   } catch {
     return false

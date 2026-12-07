@@ -63,6 +63,7 @@ export interface ForgeOperationsOptions {
   readonly dora?: string | undefined
   readonly dora1?: string | undefined
   readonly startTimeoutMs?: number | undefined
+  readonly zenohMulticast?: boolean | undefined
   readonly callTimeoutMs?: number | undefined
   readonly events?: boolean | undefined
   readonly onCatalogChange?: (() => void) | undefined
@@ -100,6 +101,7 @@ export class ForgeOperations {
   private readonly onCatalogChange: (() => void) | undefined
   private readonly dora: string | undefined
   private readonly dora1: string | undefined
+  private readonly zenohMulticast: boolean | undefined
   private loaded: Promise<void> | undefined
 
   constructor(options: ForgeOperationsOptions) {
@@ -108,6 +110,7 @@ export class ForgeOperations {
     const roots = options.roots === undefined || options.roots.length === 0 ? [this.paths.skills] : options.roots
     this.catalogs = roots.map(root => new ForgeCatalog(root))
     this.catalog = this.catalogs[0]!
+    this.zenohMulticast = options.zenohMulticast
     this.runtime = new SkillRuntimeManager({
       home: options.home,
       modelsRoot: this.paths.models,
@@ -116,6 +119,7 @@ export class ForgeOperations {
       dora: options.dora,
       dora1: options.dora1,
       startTimeoutMs: options.startTimeoutMs,
+      zenohMulticast: options.zenohMulticast,
     })
     this.models = this.runtime.models
     this.profiles = new DshProfileStore({ profilesRoot: options.profilesRoot })
@@ -450,6 +454,7 @@ export class ForgeOperations {
       modelsRoot: this.paths.models,
       dora: this.dora,
       dora1: this.dora1,
+      zenohMulticast: this.zenohMulticast,
       registryUrl: this.registry.baseUrl,
       skills,
       ...(options.offline === true ? { offline: true } : {}),
@@ -464,7 +469,7 @@ export class ForgeOperations {
   }
 
   /**
-   * Deterministically bootstrap Forge runtime dependencies (`dora` 0.4.1, `dora1` 1.0.1,
+   * Deterministically bootstrap Forge runtime dependencies (`dora` 0.4.1, `dora1` 1.2.0,
    * managed directories, and optional `cordis.patch.yml` config) on a new or incomplete host.
    */
   async environmentSetup(options: {

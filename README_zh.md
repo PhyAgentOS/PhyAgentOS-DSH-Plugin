@@ -57,7 +57,7 @@ pnpm dsh web
 装好插件并打开 DSH 新对话后，无需手动配置 Dora 或编辑 `cordis.patch.yml`，直接依次发送即可：
 
 1. **体检**：“刚装完 Forge 插件，检查一下这台机器的 Forge 运行环境还缺什么。”（`forge_environment_check`）
-2. **装运行时**：“帮我初始化 Forge 初始环境：把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.0.1` 装到 `~/.dsh/forge/support/` 并自检（需要镜像时可附带 PyPI 镜像地址）。”（`forge_environment_setup`）
+2. **装运行时**：“帮我初始化 Forge 初始环境：把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.2.0` 装到 `~/.dsh/forge/support/` 并自检（需要镜像时可附带 PyPI 镜像地址）。”（`forge_environment_setup`）
 3. **调配置**：“查看 `web` profile 下的 Forge 配置，如需修改模型目录 `models.root` 或 Registry 请帮我安全更新并留备份。”（`forge_config_read` / `forge_config_write`）
 
 更多镜像、离线二进制与配置回滚示例见 [部署与配置](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/deployment.md)。
@@ -70,7 +70,7 @@ pnpm dsh web
 | --- | --- | --- |
 | 查看已安装 skill | “列出本机已安装的 Forge skill，以及各自的运行状态。” | `forge_skill_list` |
 | 环境体检 | “刚装完插件，检查这台机器能不能跑 Forge（dora、Node、Python、数据根、磁盘、registry、端口）。” | `forge_environment_check` |
-| 新机环境初始化 | “帮我把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.0.1` 装到 `~/.dsh/forge/support/` 并配好验证。” | `forge_environment_setup`、`forge_config_write` |
+| 新机环境初始化 | “帮我把 Forge 1 `dora 0.4.1` 和 Forge 2 `dora1 1.2.0` 装到 `~/.dsh/forge/support/` 并配好验证。” | `forge_environment_setup`、`forge_config_write` |
 | 本地模型检索 | “检索 `~/.dsh/forge/models` 下的本地模型权重，查看或校验 `sam3`。” | `forge_model_search`、`forge_model_info`、`forge_model_verify` |
 | 查看可下载 skill | “搜索 Forge registry 中与机器人仿真有关的 skill。” | `forge_skill_search` |
 | 选择 profile | “查看 robot-control-sim 的可用 profile 和运行条件。” | 安装后使用 `forge_skill_inspect` |
@@ -113,9 +113,10 @@ CLI 默认输出 JSON。action/session 的受理不等于执行完成，应通�
     runtime:
       dora: /path/to/dora
       dora1: /path/to/dora1
+      zenohMulticast: false # 默认 false（为 Forge 2 注入 DORA_ZENOH_MULTICAST=off）
 ```
 
-请按 skill 要求替换可执行文件路径。`DSH_FORGE_HOME`、`DSH_FORGE_REGISTRY_URL`、`DSH_FORGE_DORA`、`DSH_FORGE_DORA1` 可提供环境默认值。优先级、鉴权 registry 和可选配置台见 [配置与数据](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/usage.md#配置与数据)。
+请按 skill 要求替换可执行文件路径。`DSH_FORGE_HOME`、`DSH_FORGE_REGISTRY_URL`、`DSH_FORGE_DORA`、`DSH_FORGE_DORA1` 可提供环境默认值；宿主显式设置 `DORA_ZENOH_MULTICAST` 时优先级高于 `runtime.zenohMulticast`。优先级、鉴权 registry 和可选配置台见 [配置与数据](https://github.com/PhyAgentOS/PhyAgentOS-DSH-Plugin/blob/main/docs/usage.md#配置与数据)。
 
 ## 开发与发布
 

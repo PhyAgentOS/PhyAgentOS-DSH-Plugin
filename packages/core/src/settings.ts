@@ -14,7 +14,7 @@ export interface ForgeRowConfig {
   skills?: { roots?: string[]; watch?: boolean }
   models?: { root?: string; mirror?: string }
   registry?: { url?: string; timeoutMs?: number; token?: string; tokenEnv?: string }
-  runtime?: { dora?: string; dora1?: string; startTimeoutMs?: number }
+  runtime?: { dora?: string; dora1?: string; startTimeoutMs?: number; zenohMulticast?: boolean }
   gateway?: { callTimeoutMs?: number }
   ui?: { port?: number; enabled?: boolean }
 }
@@ -247,11 +247,12 @@ export function validateConfig(input: unknown): ForgeRowConfig {
   }
   if (source['runtime'] !== undefined) {
     const runtime = record(source['runtime'], 'runtime')
-    for (const key of Object.keys(runtime)) if (!['dora', 'dora1', 'startTimeoutMs'].includes(key)) throw new ForgeError('FORGE_CONFIG_INVALID', `unknown key runtime.${key}`)
+    for (const key of Object.keys(runtime)) if (!['dora', 'dora1', 'startTimeoutMs', 'zenohMulticast'].includes(key)) throw new ForgeError('FORGE_CONFIG_INVALID', `unknown key runtime.${key}`)
     config.runtime = {}
     if (runtime['dora'] !== undefined) config.runtime.dora = string(runtime['dora'], 'runtime.dora')
     if (runtime['dora1'] !== undefined) config.runtime.dora1 = string(runtime['dora1'], 'runtime.dora1')
     if (runtime['startTimeoutMs'] !== undefined) config.runtime.startTimeoutMs = number(runtime['startTimeoutMs'], 'runtime.startTimeoutMs')
+    if (runtime['zenohMulticast'] !== undefined) config.runtime.zenohMulticast = boolean(runtime['zenohMulticast'], 'runtime.zenohMulticast')
   }
   if (source['gateway'] !== undefined) {
     const gateway = record(source['gateway'], 'gateway')

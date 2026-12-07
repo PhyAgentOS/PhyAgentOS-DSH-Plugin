@@ -325,7 +325,7 @@ and never start two runtimes on the same gateway_url.
 | Forge 1.x | 0.4.1 (dora-message 0.7.0) | 1.x | 1.x | baseline of the currently installed bundles |
 | Forge 2.x | >=1.0.1,<2 | 2.x | 2.x | every node artifact must be rebuilt for dora 1.x |
 
-\`pip install "dora-rs-cli==1.0.1"\` provides the Forge 2 CLI (\`dora-cli 1.0.1\`); \`dora-rs\` alone is only
+\`pip install "dora-rs-cli==1.2.0"\` provides the Forge 2 CLI (\`dora-cli 1.2.0\`); \`dora-rs\` alone is only
 the Python node API and ships no CLI. Swapping generations inside one instance requires all nodes
 rebuilt, then start a separate instance:
 

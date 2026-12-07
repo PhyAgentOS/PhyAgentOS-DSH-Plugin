@@ -37,7 +37,7 @@ gateway per active skill. Use the forge_* tools instead of editing files by hand
 | change tuning (control_hz, poses, frames…) | \`forge_profile_files\` → \`forge_profile_read\` → \`forge_profile_write\` |
 | diagnose why it will not run | \`forge_skill_doctor\`; full report with \`forge_doctor_report\` |
 | verify the machine can run Forge at all (right after installing the plugin) | \`forge_environment_check\` |
-| install/bootstrap Forge 1 \`dora\` (0.4.1) & Forge 2 \`dora1\` (1.0.1) on a new machine | \`forge_environment_setup\` (preview with \`dry_run: true\`) |
+| install/bootstrap Forge 1 \`dora\` (0.4.1) & Forge 2 \`dora1\` (1.2.0) on a new machine | \`forge_environment_setup\` (preview with \`dry_run: true\`) |
 | read or safely update DSH plugin config (\`cordis.patch.yml\`) | \`forge_config_read\` → \`forge_config_write\` (rollback: \`forge_config_restore\`) |
 | search or inspect local model weights under \`<home>/models\` | \`forge_model_search\` / \`forge_model_info\` / \`forge_model_verify\` |
 | reclaim disk | \`forge_cache_summary\` then \`forge_cache_gc\` |
@@ -109,10 +109,10 @@ forge_environment_check
 
 When the user explicitly asks to set up or configure a new machine's Forge runtime environment:
 
-1. **Inspect first**: run \`forge_environment_check\` and \`forge_config_read\` to see what is missing (\`dora\` 0.4.1, \`dora1\` 1.0.1, Python, writable \`<home>\`, registry, models dir).
+1. **Inspect first**: run \`forge_environment_check\` and \`forge_config_read\` to see what is missing (\`dora\` 0.4.1, \`dora1\` 1.2.0, Python, writable \`<home>\`, registry, models dir).
 2. **Plan before mutating (or apply directly if the user explicitly asked to install)**:
    - Call \`forge_environment_setup\` (use \`dry_run: true\` first if the user wants to review the plan).
-   - It creates \`<home>/{skills,models,models/cache,support/bin,runtime}\` and installs pinned \`dora-rs-cli==0.4.1\` (Forge 1 → \`<home>/support/dora-venv\`, linked at \`<home>/support/bin/dora\`) and \`dora-rs-cli==1.0.1\` (Forge 2 → \`<home>/support/dora1-venv\`, linked at \`<home>/support/bin/dora1\`) using \`uv\` (preferred, auto-manages Python 3.12) or \`python3 -m venv\`.
+   - It creates \`<home>/{skills,models,models/cache,support/bin,runtime}\` and installs pinned \`dora-rs-cli==0.4.1\` (Forge 1 → \`<home>/support/dora-venv\`, linked at \`<home>/support/bin/dora\`) and \`dora-rs-cli==1.2.0\` (Forge 2 → \`<home>/support/dora1-venv\`, linked at \`<home>/support/bin/dora1\`) using \`uv\` (preferred, auto-manages Python 3.12) or \`python3 -m venv\`.
    - Pass \`index_url\` (e.g. a PyPI mirror) if PyPI is slow, or \`dora_binary_path\` / \`dora1_binary_path\` for offline installs. Existing healthy binaries are kept untouched unless \`force: true\`.
    - \`<home>/support/bin/{dora,dora1}\` is auto-discovered by Forge; only set \`write_profile_config: true\` or call \`forge_config_write\` when pinning explicit paths, \`registry.url\`, \`models.root\`, or \`home\`.
 3. **Never hand-edit \`cordis.patch.yml\`**: always use \`forge_config_read\` → \`forge_config_write\` (merges by default, validates schema, creates a timestamped backup and returns a diff; rollback with \`forge_config_restore\`).
