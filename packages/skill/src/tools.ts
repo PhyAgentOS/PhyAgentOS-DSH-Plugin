@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ForgeError, type ForgeOperations } from '@x-era/forge-core'
+import { imageOutput, storeImages } from './images.js'
 
 const objectOutput = {
   schema: { type: 'object', additionalProperties: true },
@@ -730,7 +731,7 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
 
     ctx.tools.register(defineTool({
       name: 'forge_tool_call',
-      description: 'Invoke a Forge tool on a running skill. Query tools answer synchronously. Action/session tools automatically subscribe to the Gateway SSE event stream (GET /invocations/{id}/events) until terminal and return final outputs (set wait=false to return the 202 invocation_id immediately for concurrent calls, then block with forge_invocation_wait). A timeout or unknown outcome must not be retried blindly.',
+      description: 'Invoke a Forge tool on a running skill. Query tools answer synchronously. Action/session tools automatically subscribe to the Gateway SSE event stream (GET /invocations/{id}/events) until terminal and return final outputs (set wait=false to return the 202 invocation_id immediately for concurrent calls, then block with forge_invocation_wait). Images in the result are returned as images, each named after the field it was in, such as outputs.top. A timeout or unknown outcome must not be retried blindly.',
       parameters: {
         name: { type: 'string', required: true, description: 'Installed skill name with a healthy runtime' },
         tool_id: { type: 'string', required: true, description: 'Tool id such as sim.move_eef' },
@@ -738,13 +739,13 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
         wait: { type: 'boolean', description: 'For async action/session tools (HTTP 202), wait via Gateway SSE until terminal and return final outputs (default true). Set false to return immediately with invocation_id.' },
         wait_timeout_ms: { type: 'integer', description: 'Optional SSE wait timeout in milliseconds (default 120000). On timeout, returns current read-only status without retrying.' },
       },
-      output: objectOutput,
+      output: imageOutput,
       async execute(args: { name: string; tool_id: string; arguments?: Record<string, unknown>; wait?: boolean; wait_timeout_ms?: number }) {
         try {
-          return await ops.toolCall(args.name, args.tool_id, args.arguments ?? {}, {
+          return await storeImages(ctx, await ops.toolCall(args.name, args.tool_id, args.arguments ?? {}, {
             ...(args.wait === undefined ? {} : { wait: args.wait }),
             ...(args.wait_timeout_ms === undefined ? {} : { waitTimeoutMs: args.wait_timeout_ms }),
-          })
+          }))
         } catch (error) {
           return failure(error)
         }

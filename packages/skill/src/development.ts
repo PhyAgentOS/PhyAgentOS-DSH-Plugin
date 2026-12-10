@@ -226,6 +226,15 @@ endpoint instance. JSON integers stay within ±(2^53−1). HTTP 202, Action term
 verdict are different stages; accepted cancellation is not physical stop. Check model capability,
 handler capability and deployed chain separately — a library feature does not mean every node exposes it.
 
+Returning images: put this object anywhere in a tool result and forge_tool_call gives it to the model as
+an image, dropping only data from the JSON:
+
+    {"type": "image", "content_type": "image/jpeg", "data": "<base64>"}
+
+content_type is image/jpeg, image/png, image/webp or image/gif. The image is named after its field, such as
+outputs.top, so name the field after what it shows. Other fields, such as a camera name or a timestamp, may
+sit in the same object.
+
 ## 6. Runtime startup order (this forge)
 
 1. read manifest, choose profile; 2. preflight (dora, binaries, assets, env, gateway port);
