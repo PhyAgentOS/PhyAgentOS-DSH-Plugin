@@ -286,6 +286,16 @@ Provider SPI:       query | start,cancel,status,result | start,stop,status,resul
 
 身份要区分：`request_id`（一次交换）、`invocation_id`（逻辑调用）、`attempt_id`（执行尝试）。HTTP 202、Action 终态与任务判定是不同阶段；取消被接受不等于已物理停止。
 
+**工具返回图片**
+
+在工具结果的任意位置放一个这样的对象，`forge_tool_call` 会把它作为图片交给模型，JSON 里只去掉 `data`：
+
+```json
+{ "type": "image", "content_type": "image/jpeg", "data": "<base64>" }
+```
+
+`content_type` 是 `image/jpeg`、`image/png`、`image/webp` 或 `image/gif`。图片以所在字段命名，例如 `outputs.top`，字段名要能说明拍的是什么。相机名、时间戳等可以作为别的字段放在同一个对象里。
+
 ## 12. 与 PhyAgentOS 的差异
 
 | 项 | PhyAgentOS | 本 forge |

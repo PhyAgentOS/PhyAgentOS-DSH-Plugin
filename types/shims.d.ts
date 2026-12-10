@@ -35,6 +35,10 @@ declare module '@deepseek-ai/cordis' {
       register(definition: import('@deepseek-ai/dsh-tools').ToolDefinition): Disposable
     }
     effect(fn: () => (() => void) | void): Disposable
+    /** Resolve an optional service; undefined while it is not mounted. */
+    get<K extends string & keyof this>(name: K, strict?: boolean): undefined | this[K]
+    get(name: string, strict?: boolean): any
+    readonly attachments: import('@deepseek-ai/dsh-attachment').AttachmentStore
     /** Present only in a profile launched by dsh. */
     readonly profileContext?: { readonly name?: string; readonly dir?: string }
     /** The DSH web server; absent in headless-style hosts. */
@@ -76,14 +80,9 @@ declare module '@deepseek-ai/schemastery' {
 }
 
 declare module '@deepseek-ai/dsh-tools' {
-  export interface ToolContent {
-    type: 'text'
-    text: string
-  }
-
   export interface ToolOutput<T> {
     schema: Record<string, unknown>
-    render(args: unknown, value: T): ToolContent[]
+    render(args: unknown, value: T): import('@deepseek-ai/dsh-llm').ContentBlock[]
   }
 
   export interface ToolDefinition {
@@ -103,6 +102,45 @@ declare module '@deepseek-ai/dsh-tools' {
   }
 
   export function defineTool<T>(options: DefineToolOptions<T>): ToolDefinition
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  export interface TextBlock {
+    type: 'text'
+    text: string
+  }
+
+  export interface ImageBlock {
+    type: 'image'
+    attachment: import('@deepseek-ai/dsh-attachment').ImageAttachmentRef
+  }
+
+  export type ContentBlock = TextBlock | ImageBlock
+}
+
+declare module '@deepseek-ai/dsh-attachment' {
+  export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+  export interface ImageAttachmentRef {
+    attachmentId: string
+    mediaType: ImageMediaType
+    bytes: number
+    width: number
+    height: number
+    name?: string
+    originalDimensions?: { width: number; height: number }
+  }
+
+  export interface SaveImageAttachment {
+    data: Uint8Array
+    mediaType: ImageMediaType
+    name?: string
+  }
+
+  export interface AttachmentStore {
+    /** Commit one ordered batch; rejects without saving anything when an image is refused. */
+    saveImages(inputs: readonly SaveImageAttachment[]): Promise<readonly ImageAttachmentRef[]>
+  }
 }
 
 declare module '@deepseek-ai/dsh-skill' {
