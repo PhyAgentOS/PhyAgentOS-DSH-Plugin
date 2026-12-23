@@ -84,22 +84,25 @@ pnpm dsh web
 
 ### `forge_code`
 
-`forge_code` 在 Python 会话里调用运行中 skill 的 Gateway 工具。每个对话有自己独立的会话，变量、导入和函数在多次调用之间保留，同一个对话后续的调用还能继续使用；不同对话互不影响。需要连续调用多个工具、根据结果做判断（循环、`if`、`try`）时用它；只调用一次、看一眼结果就用 `forge_tool_call`。会话支持 Forge 2 的 skill，第一次调用时会准备自己的虚拟环境。
+`forge_code` 在 Python 会话里调用运行中 skill 的 Gateway 工具。每个对话有自己独立的会话，在这个对话的工作目录里运行；变量、导入和函数在多次调用之间保留，同一个对话后续的调用还能继续使用；不同对话互不影响。需要连续调用多个工具、根据结果做判断（循环、`if`、`try`）时用它；只调用一次、看一眼结果就用 `forge_tool_call`。会话支持 Forge 2 的 skill，第一次调用时会准备自己的虚拟环境。
 
 ```python
-forge.skills()                 # 正在运行的 skill
+print(forge.skills())          # 正在运行的 skill
 arm = forge.skill("dual-arm")  # skill 名和工具名只是示意
 print(arm)                     # 列出这个 skill 的工具
-arm.camera.look(camera="top")  # 调用一个工具并等它结束
+view = arm.camera.look(camera="top")     # 调用一个工具并等它结束
+show(view["image"], caption="top view")  # 把图片交给模型
 left = arm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # 发出后立刻返回句柄
 right = arm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
 left.wait()
 right.wait()                   # 两个动作同时执行
 ```
 
-- 工具失败时抛 `ToolError`（结果未知为 `OutcomeUnknown`，没做完就停了为 `ToolStopped`：被 skill 或 Gateway 停下，或被取消，包括 `call.cancel()` 和点停止），可以用 `try`/`except` 接住并换一种做法；出过问题的调用会在结果里附上调用记录，包括代码接住的失败。
-- 点停止或超时（`timeout_ms`，默认 5 分钟）时代码收到 `KeyboardInterrupt`，还在执行的调用会被请求取消。停不住的调用用 `forge_runtime_stop`（`force`）或 `forge stop <skill> --force` 才能强制停下，这需要用户明确要求。
-- 工具返回的图片是 `Image` 对象，只有 `show(x)` 过的图片才会交给模型，工具返回的和代码自己生成的都一样；最后一行表达式只回显文字。
+- 返回给模型的只有三样：代码 `print` 的内容、`show(x)` 过的图片、没接住的错误（出错的行和错误信息）。最后一行的值不会自动显示。
+- 打印的内容超过 16000 个字符，或者图片超过 DSH 一次能收的张数时，放不下的部分存到系统临时目录，返回里给出路径。
+- 工具失败时抛 `ToolError`（结果未知为 `OutcomeUnknown`，没做完就停了为 `ToolStopped`：被 skill 或 Gateway 停下，或被取消，包括 `call.cancel()` 和点停止），可以用 `try`/`except` 接住并换一种做法。
+- 点停止或超时（`timeout_ms`，默认 5 分钟）时代码收到 `KeyboardInterrupt`，后面的不再执行，还在执行的调用会被请求取消；变量保留。60 秒还停不下来的代码会连同 Python 进程一起结束，变量也就没了。停不住的调用用 `forge_runtime_stop`（`force`）或 `forge stop <skill> --force` 才能强制停下，这需要用户明确要求。
+- 工具返回的图片是 `Image` 对象，只有 `show(x)` 过的图片才会交给模型，工具返回的和代码自己生成的都一样。`x` 也可以是图片文件的路径。
 - 会话运行在自己的虚拟环境里，可以用 pip 安装库：`subprocess.run([sys.executable, "-m", "pip", "install", "numpy"])`。
 - `reset` 清空这个对话的变量，正在执行的调用会被取消。
 

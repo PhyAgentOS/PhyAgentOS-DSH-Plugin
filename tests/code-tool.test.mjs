@@ -1,108 +1,210 @@
 import assert from 'node:assert/strict'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { register } from 'node:module'
-import { test } from 'node:test'
+import { basename, dirname } from 'node:path'
+import { after, test } from 'node:test'
 
-import { ForgeError } from '../packages/core/lib/index.js'
+import { ForgeError, newCodeFile } from '../packages/core/lib/index.js'
+import { setupCode } from './support/code.mjs'
 
 register('../scripts/support/stub-loader.mjs', import.meta.url)
 const { registerForgeTools } = await import('../packages/skill/lib/tools.js')
 const { endSessionsWithAgents, formatCodeResult } = await import('../packages/skill/lib/code.js')
 
-const RESULT = { ok: true, output: 'hi\n', images: [], variablesLost: false, ended: false, elapsedMs: 5, calls: [] }
-const TOP_VIEW = { name: 'top view', contentType: 'image/jpeg', data: Buffer.from([1, 2, 3, 4]) }
+// The files forge_code saves stay for the model to read; here nobody does.
+after(() => rm(dirname(newCodeFile('image', 'png')), { recursive: true }))
 
-/** A DSH attachment store that names every saved image after its input. */
-const STORE = {
-  saveImages: async inputs => inputs.map(({ name, mediaType, data }) => ({
-    attachmentId: `id-${name}`,
-    mediaType,
-    bytes: data.length,
-    width: 1,
-    height: 1,
-    name,
-  })),
+const RESULT = { ok: true, output: 'hi\n', images: [], elapsedMs: 5 }
+const TOP_VIEW = { name: 'top view', contentType: 'image/jpeg', data: Buffer.from([1, 2, 3, 4]) }
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+
+/** A DSH attachment store that takes up to `maxImagesPerMessage` images at once and names each after its input. */
+function store(maxImagesPerMessage = 20) {
+  return {
+    imageLimits: { maxImagesPerMessage },
+    saveImages: async inputs => {
+      if (inputs.length > maxImagesPerMessage) throw new Error('Image batch exceeds the limit.')
+      return inputs.map(({ name, mediaType, data }) => ({
+        attachmentId: `id-${name}`,
+        mediaType,
+        bytes: data.length,
+        width: 1,
+        height: 1,
+        name,
+      }))
+    },
+  }
 }
 
-/** Register the forge tools against a fake context and return the forge_code definition. */
-function forgeCode(codeRun, store = STORE) {
+/** Register the forge tools over `operations` in a fake DSH with these services and return the forge_code definition. */
+function forgeCode(operations, services = { attachments: store() }) {
   const tools = new Map()
   const ctx = {
     tools: { register: tool => { tools.set(tool.name, tool); return () => undefined } },
-    get: name => name === 'attachments' ? store ?? undefined : undefined,
+    get: name => services[name],
   }
-  registerForgeTools(ctx, { operations: { codeRun }, roots: [] })
+  registerForgeTools(ctx, { operations, roots: [] })
   return tools.get('forge_code')
 }
 
-test('forge_code runs the code in the session of its conversation, with reset, time limit and signal', async () => {
-  const calls = []
-  const tool = forgeCode(async (...args) => { calls.push(args); return RESULT })
-  const signal = new AbortController().signal
+const returning = result => ({ codeRun: async () => result })
+const context = () => ({ callId: 'c1', agent: { id: 's1' }, signal: new AbortController().signal })
 
-  const value = await tool.execute(
-    { code: 'print("hi")', reset: true, timeout_ms: 1000 },
-    { callId: 'c1', agent: { id: 's1' }, signal },
-  )
-  assert.deepEqual(calls, [['s1', 'print("hi")', { reset: true, timeoutMs: 1000, signal }]])
-  assert.deepEqual(tool.output.render({ code: 'print("hi")' }, value), [{ type: 'text', text: 'hi' }])
+/** What the model gets for a call: its text, then its images. */
+async function call(tool, args, exec = context()) {
+  const [text, ...images] = tool.output.render(args, await tool.execute(args, exec))
+  return { text: text.text, images: images.map(block => [block.type, block.attachment.name]) }
+}
 
-  await tool.execute({ code: 'print("hi")' }, { callId: 'c2', signal })
-  assert.deepEqual(calls[1], ['default', 'print("hi")', { reset: false, signal }])
-  assert.equal(tool.timeoutMs, undefined)
+test('forge_code runs the code in the session and the working directory of its conversation', async () => {
+  const runs = []
+  const asked = []
+  const operations = { codeRun: async (...args) => { runs.push(args); return RESULT } }
+  const workingDirectory = {
+    ensure: async (agent, signal) => { asked.push([agent, signal]); return `/work/${agent.id}` },
+  }
+  const tool = forgeCode(operations, { attachments: store(), workingDirectory })
+  const { signal } = new AbortController()
+  const agent = { id: 's1' }
+
+  await tool.execute({ code: 'x', reset: true, timeout_ms: 1000 }, { callId: 'c1', agent, signal })
+  assert.deepEqual(runs[0], ['s1', 'x', { reset: true, timeoutMs: 1000, signal, cwd: '/work/s1' }])
+  assert.deepEqual(asked, [[agent, signal]])
+
+  await tool.execute({ code: 'x' }, { callId: 'c2', signal })
+  assert.deepEqual(runs[1], ['default', 'x', { reset: false, timeoutMs: 300000, signal }])
+
+  await forgeCode(operations).execute({ code: 'x' }, { callId: 'c3', agent, signal })
+  assert.deepEqual(runs[2], ['s1', 'x', { reset: false, timeoutMs: 300000, signal }])
 })
 
-test('shown images follow the text as image blocks and are listed in it', async () => {
-  const tool = forgeCode(async () => ({ ...RESULT, images: [TOP_VIEW] }))
-  const value = await tool.execute(
+test('the text is what the code printed, and nothing else', () => {
+  assert.equal(formatCodeResult(RESULT, 300000), 'hi')
+  assert.equal(formatCodeResult({ ...RESULT, ok: false, output: 'hi\nTraceback (cell 1):' }, 300000), 'hi\nTraceback (cell 1):')
+  assert.equal(formatCodeResult({ ...RESULT, output: '' }, 300000), '(no output)')
+  assert.equal(formatCodeResult({ ...RESULT, output: '\n' }, 300000), '(no output)')
+})
+
+test('a stop adds one line, with the time limit when that was the reason', () => {
+  const stopped = { ...RESULT, ok: false }
+  assert.equal(formatCodeResult({ ...stopped, interrupted: 'timeout' }, 300000), 'hi\nTimeout after 300s. Code stopped.')
+  assert.equal(formatCodeResult({ ...stopped, output: '', interrupted: 'timeout' }, 1500), 'Timeout after 1.5s. Code stopped.')
+  assert.equal(formatCodeResult({ ...stopped, interrupted: 'aborted' }, 300000), 'hi\nCode stopped by user.')
+  assert.equal(formatCodeResult({ ...stopped, output: '', interrupted: 'aborted' }, 300000), 'Code stopped by user.')
+})
+
+test('a Python session that is gone adds one line', () => {
+  const ended = { ...RESULT, ok: false }
+  assert.equal(
+    formatCodeResult({ ...ended, crashed: 'SIGSEGV' }, 300000),
+    'hi\nPython session crashed (SIGSEGV). All variables are gone.',
+  )
+  assert.equal(
+    formatCodeResult({ ...ended, output: '', crashed: 'exit code 3' }, 300000),
+    'Python session crashed (exit code 3). All variables are gone.',
+  )
+  assert.equal(
+    formatCodeResult({ ...ended, interrupted: 'timeout', killed: true }, 300000),
+    'hi\nTimeout after 300s. Code stopped.\nPython session killed. All variables are gone.',
+  )
+  assert.equal(
+    formatCodeResult({ ...RESULT, crashedEarlier: 'SIGSEGV' }, 300000),
+    'Python session crashed earlier (SIGSEGV) and has been restarted. All variables are gone.\nhi',
+  )
+  assert.equal(
+    formatCodeResult({ ...RESULT, output: '', crashedEarlier: 'exit code 3' }, 300000),
+    'Python session crashed earlier (exit code 3) and has been restarted. All variables are gone.\n(no output)',
+  )
+})
+
+test('long output comes as the path of its file and its end', () => {
+  const output = `${'x'.repeat(1999)}\n`
+  const end = 'x'.repeat(1999)
+  assert.equal(
+    formatCodeResult({ ...RESULT, output, outputFile: { path: '/tmp/forge-code-x7k2/output-1.txt' } }, 300000),
+    `Output too long. Full output saved to: /tmp/forge-code-x7k2/output-1.txt\nLast 2000 characters:\n${end}`,
+  )
+  assert.equal(
+    formatCodeResult({ ...RESULT, output, outputFile: { error: 'ENOSPC: no space left on device, write' } }, 300000),
+    `Output too long. The full output could not be saved: ENOSPC: no space left on device, write\nLast 2000 characters:\n${end}`,
+  )
+})
+
+test('shown images follow the text as image blocks', async () => {
+  const images = [TOP_VIEW, { ...TOP_VIEW, name: 'step 1/3' }, { ...TOP_VIEW, name: 'a\\b' }]
+  assert.deepEqual(await call(forgeCode(returning({ ...RESULT, images })), { code: 'show(img)' }), {
+    text: 'hi',
+    // DSH keeps only what follows the last slash of a name.
+    images: [['image', 'top view'], ['image', 'step 1-3'], ['image', 'a-b']],
+  })
+  assert.deepEqual(await call(forgeCode(returning({ ...RESULT, output: '', images: [TOP_VIEW] })), { code: 'show(img)' }), {
+    text: '(no output)',
+    images: [['image', 'top view']],
+  })
+})
+
+test('images DSH cannot take at once are saved to files, the last ones are shown', async () => {
+  const images = [
+    { name: 'step 1/4', contentType: 'image/png', data: PNG },
+    { name: 'close to the box', contentType: 'image/jpeg', data: Buffer.from('second') },
+    { name: 'step 3/4', contentType: 'image/png', data: PNG },
+    { name: 'last', contentType: 'image/webp', data: PNG },
+  ]
+  const result = await call(
+    forgeCode(returning({ ...RESULT, images }), { attachments: store(2) }),
     { code: 'show(img)' },
-    { callId: 'c1', agent: { id: 's1' }, signal: new AbortController().signal },
   )
-  const content = tool.output.render({ code: 'show(img)' }, value)
-
-  assert.deepEqual(content.map(block => block.type), ['text', 'image'])
-  assert.equal(content[0].text, 'hi\n[images] 1: top view')
-  assert.equal(content[1].attachment.attachmentId, 'id-top view')
+  assert.deepEqual(result.images, [['image', 'step 3-4'], ['image', 'last']])
+  const [printed, heading, first, second, ...rest] = result.text.split('\n')
+  assert.deepEqual([printed, heading, rest], ['hi', 'Too many images. The others are saved to:', []])
+  assert.match(first, /^\[step 1\/4\]: \/.*\/forge-code-\w{6}\/image-\d+\.png$/)
+  assert.match(second, /^\[close to the box\]: \/.*\/forge-code-\w{6}\/image-\d+\.jpg$/)
+  assert.deepEqual(await readFile(first.slice('[step 1/4]: '.length)), PNG)
+  assert.equal(await readFile(second.slice('[close to the box]: '.length), 'utf8'), 'second')
 })
 
-test('the rest of the result is still returned, with the reason, when there is no attachment store', async () => {
-  const tool = forgeCode(async () => ({ ...RESULT, images: [TOP_VIEW] }), null)
-  const value = await tool.execute({ code: 'show(img)' }, { callId: 'c1', agent: { id: 's1' } })
-
-  assert.deepEqual(tool.output.render({ code: 'show(img)' }, value), [
-    { type: 'text', text: 'hi\n[images not shown: no attachment store is available]' },
-  ])
-  assert.equal(value.ok, true)
-  assert.equal(value.images, undefined)
+test('the reason is given when images cannot be saved to files; the last ones are still shown', async t => {
+  const directory = dirname(newCodeFile('image', 'png'))
+  await rm(directory, { recursive: true })
+  await writeFile(directory, 'a file where the directory should be')
+  t.after(() => rm(directory))
+  const images = [TOP_VIEW, { ...TOP_VIEW, name: 'last' }]
+  const result = await call(
+    forgeCode(returning({ ...RESULT, images }), { attachments: store(1) }),
+    { code: 'show(img)' },
+  )
+  assert.deepEqual(result, {
+    text: `hi\nToo many images. The others could not be saved: EEXIST: file already exists, mkdir '${directory}'`,
+    images: [['image', 'last']],
+  })
 })
 
-test('the rest of the result is still returned, with the reason, when the store refuses them', async () => {
-  const tool = forgeCode(
-    async () => ({ ...RESULT, images: [TOP_VIEW] }),
-    { saveImages: async () => { throw new Error('Image batch exceeds the limit.') } },
-  )
-  const value = await tool.execute({ code: 'show(img)' }, { callId: 'c1', agent: { id: 's1' } })
-
-  assert.deepEqual(tool.output.render({ code: 'show(img)' }, value), [
-    { type: 'text', text: 'hi\n[images not shown: Image batch exceeds the limit.]' },
-  ])
+test('the rest of the result is still returned, with the reason, when DSH does not take the images', async () => {
+  const operations = returning({ ...RESULT, images: [TOP_VIEW] })
+  assert.deepEqual(await call(forgeCode(operations, {}), { code: 'show(img)' }), {
+    text: 'hi\nImages not shown: no attachment store is available',
+    images: [],
+  })
+  const refusing = { ...store(), saveImages: async () => { throw new Error('Image batch exceeds the limit.') } }
+  assert.deepEqual(await call(forgeCode(operations, { attachments: refusing }), { code: 'show(img)' }), {
+    text: 'hi\nImages not shown: Image batch exceeds the limit.',
+    images: [],
+  })
 })
 
 test('a session that cannot start is a result, not a thrown error', async () => {
-  const tool = forgeCode(async () => {
-    throw new ForgeError('FORGE_CODE_ENV_MISSING', 'no uv or Python interpreter found')
+  const tool = forgeCode({
+    codeRun: async () => { throw new ForgeError('FORGE_CODE_ENV_MISSING', 'no uv or Python interpreter found') },
   })
-  const value = await tool.execute({ code: 'print(1)' }, { callId: 'c1', agent: { id: 's1' } })
-
-  assert.equal(value.ok, false)
-  assert.equal(value.code, 'FORGE_CODE_ENV_MISSING')
+  const value = await tool.execute({ code: 'print(1)' }, context())
+  assert.deepEqual([value.ok, value.code], [false, 'FORGE_CODE_ENV_MISSING'])
   assert.deepEqual(tool.output.render({ code: 'print(1)' }, value), [
     { type: 'text', text: 'FORGE_CODE_ENV_MISSING: no uv or Python interpreter found' },
   ])
 })
 
 test('the code is shown on the call card', () => {
-  const tool = forgeCode(async () => RESULT)
-  assert.deepEqual(tool.presentCall({ code: 'x = 1' }), {
+  assert.deepEqual(forgeCode(returning(RESULT)).presentCall({ code: 'x = 1' }), {
     card: 'generic',
     kind: 'execute',
     title: 'forge_code',
@@ -110,133 +212,16 @@ test('the code is shown on the call card', () => {
   })
 })
 
-test('the text of a result: output, error, then one note per thing to know', () => {
-  assert.equal(formatCodeResult({ ...RESULT, output: '' }), '(no output)')
-  assert.equal(
-    formatCodeResult({ ...RESULT, interrupted: 'aborted' }),
-    'hi\n[stopped: the call was cancelled]',
-  )
-  assert.equal(
-    formatCodeResult({
-      ...RESULT,
-      ok: false,
-      error: 'ValueError: boom',
-      interrupted: 'timeout',
-      ended: true,
-      variablesLost: true,
-    }),
-    [
-      'hi',
-      'ValueError: boom',
-      '[stopped: the time limit was reached]',
-      '[the Python session ended; its variables are gone]',
-      '[the Python session was restarted before this code; earlier variables are gone]',
-    ].join('\n'),
-  )
+test('the description says what is returned', () => {
+  const { description } = forgeCode(returning(RESULT))
+  assert.ok(description.includes('Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.'), description)
 })
 
-test('output written after the previous code ended comes first, under its own heading', () => {
-  assert.equal(
-    formatCodeResult({ ...RESULT, lateOutput: 'late line\n' }),
-    '[written after the previous code ended]\nlate line\n[written by this code]\nhi',
-  )
-  assert.equal(
-    formatCodeResult({ ...RESULT, output: '', lateOutput: 'late line\n' }),
-    '[written after the previous code ended]\nlate line',
-  )
-})
-
-const CALLS = [
-  {
-    skill: 'dual-arm',
-    tool: 'camera.look',
-    arguments: { camera: 'top' },
-    elapsedMs: 85,
-    status: 'succeeded',
-  },
-  {
-    skill: 'dual-arm',
-    tool: 'manipulation.pick',
-    arguments: { target: 'obj-1' },
-    elapsedMs: 2310,
-    status: 'failed',
-    code: 'GRASP_SLIPPED_OR_EMPTY',
-    message: 'gripper closed on nothing',
-    retryable: true,
-    details: { width: 0 },
-    invocationId: 'inv-7',
-  },
-  {
-    skill: 'dual-arm',
-    tool: 'motion.home',
-    arguments: {},
-    elapsedMs: 5004,
-    status: 'unknown',
-    message: 'cancellation of inv-8 was not confirmed',
-    invocationId: 'inv-8',
-    cancelRequested: true,
-  },
-  {
-    skill: 'dual-arm',
-    tool: 'motion.move_pose',
-    arguments: { arm: 'left' },
-    elapsedMs: 3000,
-    status: 'succeeded',
-    invocationId: 'inv-5',
-    startedEarlier: true,
-  },
-  {
-    skill: 'dual-arm',
-    tool: 'base.patrol',
-    arguments: { loop: true },
-    elapsedMs: 1200,
-    status: 'running',
-    invocationId: 'inv-9',
-  },
-]
-
-test('the call record is listed when a call did not succeed or is still running', () => {
-  assert.equal(
-    formatCodeResult({ ...RESULT, output: '', calls: CALLS }),
-    [
-      '[calls]',
-      '1. dual-arm camera.look succeeded 85 ms args {"camera":"top"}',
-      '2. dual-arm manipulation.pick failed 2310 ms invocation inv-7 args {"target":"obj-1"}',
-      '   error GRASP_SLIPPED_OR_EMPTY: gripper closed on nothing [retryable] details {"width":0}',
-      '3. dual-arm motion.home unknown 5004 ms invocation inv-8 cancel requested args {}',
-      '   error cancellation of inv-8 was not confirmed',
-      '4. dual-arm motion.move_pose succeeded 3000 ms invocation inv-5 started earlier args {"arm":"left"}',
-      '5. dual-arm base.patrol running 1200 ms invocation inv-9 args {"loop":true}',
-    ].join('\n'),
-  )
-
-  assert.equal(formatCodeResult({ ...RESULT, calls: [CALLS[0]] }), 'hi')
-  assert.equal(
-    formatCodeResult({ ...RESULT, calls: [CALLS[4]] }),
-    'hi\n[calls]\n1. dual-arm base.patrol running 1200 ms invocation inv-9 args {"loop":true}',
-  )
-  assert.equal(
-    formatCodeResult({ ...RESULT, interrupted: 'aborted', calls: [CALLS[0]] }),
-    'hi\n[stopped: the call was cancelled]\n[calls]\n1. dual-arm camera.look succeeded 85 ms args {"camera":"top"}',
-  )
-  assert.equal(
-    formatCodeResult({ ...RESULT, calls: [{ ...CALLS[0], cancelRequested: true }] }),
-    'hi\n[calls]\n1. dual-arm camera.look succeeded 85 ms cancel requested args {"camera":"top"}',
-  )
-})
-
-test('finalizeContent puts the result back when DSH aborted the call, and leaves other results alone', async () => {
-  const tool = forgeCode(async () => ({
-    ...RESULT,
-    ok: false,
-    output: '',
-    error: '<error>',
-    interrupted: 'aborted',
-  }))
-  const exec = { callId: 'c1', agent: { id: 's1' }, signal: AbortSignal.abort() }
-  const value = await tool.execute({ code: 'x' }, exec)
-  const content = [{ type: 'text', text: '<error>\n[stopped: the call was cancelled]' }]
-  assert.deepEqual(tool.output.render({ code: 'x' }, value), content)
+test('finalizeContent puts text and images back when DSH aborted the call, and leaves other results alone', async () => {
+  const tool = forgeCode(returning({ ...RESULT, ok: false, images: [TOP_VIEW], interrupted: 'aborted' }))
+  const exec = { ...context(), signal: AbortSignal.abort() }
+  const content = tool.output.render({ code: 'x' }, await tool.execute({ code: 'x' }, exec))
+  assert.deepEqual(content.map(block => block.text ?? block.attachment.name), ['hi\nCode stopped by user.', 'top view'])
 
   const aborted = { content: [], error: { message: 'aborted', info: { code: 'ABORTED' } } }
   assert.equal(tool.finalizeContent({ ...exec, agent: { id: 's2' } }, aborted), undefined)
@@ -262,4 +247,63 @@ test('ending a conversation ends its Python session', () => {
 
   stop()
   assert.equal(listeners.has('agent/disposed'), false)
+})
+
+test('the example of the design, from the tool to the gateway', async t => {
+  const answer = outputs => ({ status: 'succeeded', outputs })
+  const { operations, gateway } = await setupCode(t, {
+    'camera.look': {
+      semantics: 'query',
+      result: answer({ image: { type: 'image', content_type: 'image/png', data: PNG.toString('base64') } }),
+    },
+    'perception.locate': { semantics: 'query', result: answer({ id: 'obj-1' }) },
+    'manipulation.pick': {
+      semantics: 'action',
+      result: {
+        status: 'failed',
+        error: {
+          code: 'GRASP_SLIPPED_OR_EMPTY',
+          message: 'the jaw closed empty after two perception attempts',
+          retryable: true,
+          details: { measured_opening_m: 0.003, min_empty_opening_m: 0.008, attempts: 2 },
+        },
+      },
+    },
+    'manipulation.place': { semantics: 'action' },
+  })
+  const tool = forgeCode(operations)
+  for (const code of ['import math', 'speed = 0.1', 'print(speed)']) await tool.execute({ code }, context())
+
+  const result = await call(tool, {
+    code: `arm = forge.skill("forge2-minimal")
+view = arm.camera.look(camera="top")
+show(view["image"], caption="top view")
+target = arm.perception.locate(prompt="乐事薯片")
+print("found", target["id"])
+r = arm.manipulation.pick(target=target["id"])
+if r["held"]:
+    arm.manipulation.place(xyz=[0.30, 0.10, 0.02])`,
+  })
+  assert.equal(result.text, `found obj-1
+Traceback (cell 4):
+  line 6: r = arm.manipulation.pick(target=target["id"])
+ToolError: GRASP_SLIPPED_OR_EMPTY: the jaw closed empty after two perception attempts [retryable] (forge2-minimal manipulation.pick)
+details: {"measured_opening_m": 0.003, "min_empty_opening_m": 0.008, "attempts": 2}`)
+  assert.deepEqual(result.images, [['image', 'top view']])
+  assert.equal(gateway.seen.includes('POST /tools/manipulation.place:invoke'), false)
+})
+
+test('an image that was saved to a file can be shown from its path', async t => {
+  const { operations } = await setupCode(t, {})
+  const tool = forgeCode(operations, { attachments: store(1) })
+  const many = await call(tool, {
+    code: `import base64
+png = Image("image/png", base64.b64decode("${PNG.toString('base64')}"))
+for i in range(2):
+  show(png, caption=f"step {i + 1}/2")`,
+  })
+  assert.deepEqual(many.images, [['image', 'step 2-2']])
+  const path = many.text.split('[step 1/2]: ')[1]
+  const again = await call(tool, { code: `show(${JSON.stringify(path)})` })
+  assert.deepEqual(again, { text: '(no output)', images: [['image', basename(path)]] })
 })

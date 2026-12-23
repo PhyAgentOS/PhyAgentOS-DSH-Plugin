@@ -84,22 +84,25 @@ The two built-in skills are agent instructions, not downloaded robot runtimes. A
 
 ### `forge_code`
 
-`forge_code` calls the Gateway tools of running skills from a Python session. Each conversation has its own session: variables, imports and functions stay between calls, so later calls in the same conversation can keep using them, and other conversations are separate. Use it when you need several tool calls with decisions between them (loops, `if`, `try`); use `forge_tool_call` when you only need one call and a look at its result. The session supports Forge 2 skills and sets up its own virtual environment on the first call.
+`forge_code` calls the Gateway tools of running skills from a Python session. Each conversation has its own session, which runs in the working directory of that conversation: variables, imports and functions stay between calls, so later calls in the same conversation can keep using them, and other conversations are separate. Use it when you need several tool calls with decisions between them (loops, `if`, `try`); use `forge_tool_call` when you only need one call and a look at its result. The session supports Forge 2 skills and sets up its own virtual environment on the first call.
 
 ```python
-forge.skills()                 # running skills
+print(forge.skills())          # running skills
 arm = forge.skill("dual-arm")  # skill and tool names are examples
 print(arm)                     # lists the skill's tools
-arm.camera.look(camera="top")  # call a tool and wait for it
+view = arm.camera.look(camera="top")     # call a tool and wait for it
+show(view["image"], caption="top view")  # give the image to the model
 left = arm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # returns a handle at once
 right = arm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
 left.wait()
 right.wait()                   # both actions run at the same time
 ```
 
-- A failed tool raises `ToolError` (`OutcomeUnknown` when the result cannot be confirmed, `ToolStopped` when the call stopped before it finished: stopped by the skill or the Gateway, or cancelled, including `call.cancel()` and a stop); catch it with `try`/`except` and take another approach. When a call had a problem, the result includes the call record, including failures the code caught.
-- When you stop the call or the time limit (`timeout_ms`, default 5 minutes) is reached, the code receives `KeyboardInterrupt` and running calls are asked to cancel. A call that cannot be confirmed as stopped needs `forge_runtime_stop` (`force`) or `forge stop <skill> --force`, which requires an explicit user instruction.
-- Images in tool results are `Image` objects; only images passed to `show(x)` are given to the model, whether a tool returned them or the code created them; a final expression echoes text only.
+- Three things are returned to the model: what the code prints, the images it passes to `show(x)`, and an uncaught error (the failing line and the error message). The value of the last line is not shown by itself.
+- When the code prints more than 16000 characters, or shows more images than DSH takes at once, what does not fit is saved in the system's temporary directory and the result gives the path.
+- A failed tool raises `ToolError` (`OutcomeUnknown` when the result cannot be confirmed, `ToolStopped` when the call stopped before it finished: stopped by the skill or the Gateway, or cancelled, including `call.cancel()` and a stop); catch it with `try`/`except` and take another approach.
+- When you stop the call or the time limit (`timeout_ms`, default 5 minutes) is reached, the code receives `KeyboardInterrupt`, the rest of it does not run, and running calls are asked to cancel; variables are kept. Code that has not stopped after 60 seconds is ended together with its Python process, and the variables are lost. A call that cannot be confirmed as stopped needs `forge_runtime_stop` (`force`) or `forge stop <skill> --force`, which requires an explicit user instruction.
+- Images in tool results are `Image` objects; only images passed to `show(x)` are given to the model, whether a tool returned them or the code created them. `x` can also be the path of an image file.
 - The session runs in its own virtual environment and can install packages with pip: `subprocess.run([sys.executable, "-m", "pip", "install", "numpy"])`.
 - `reset` clears the variables of this conversation; running calls are cancelled.
 

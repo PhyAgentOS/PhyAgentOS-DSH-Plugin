@@ -6,16 +6,19 @@ import { fileURLToPath } from 'node:url'
 
 import { ForgeError } from './errors.js'
 import type { ResultImage } from './images.js'
+import { RunOutput, type RunText } from './run-output.js'
 
 const KERNEL_SCRIPT = fileURLToPath(new URL('./kernel.py', import.meta.url))
 const READY_TIMEOUT_MS = 15000
-const STREAM_DRAIN_MS = 2000
-const END_MARKER_WAIT_MS = 2000
+/** How long a process may take to exit when asked, and how long its children may keep its output open after that. */
+const EXIT_WAIT_MS = 2000
+/** How long to wait for a killed process, which can hang in a driver. */
+const KILL_WAIT_MS = 5000
+/** How long the last output of finished code may take to arrive; code can have closed the standard output. */
+const OUTPUT_WAIT_MS = 2000
 const MAX_TIMER_MS = 2147483647
-const DEFAULT_GRACE_MS = 5000
 const STDERR_TAIL_LENGTH = 2000
-const NOT_RUN_ERROR = 'not run: the call was stopped before the code started'
-const NOT_STOPPED_ERROR = 'the Python session did not stop and was ended; its variables are gone'
+const INTERRUPTED: KernelReply = { ok: false, error: { kind: 'interrupted', message: 'the code was stopped' } }
 
 /** A request the code made to the host that did not succeed. */
 export interface KernelCallError {
@@ -33,937 +36,477 @@ export interface KernelCallError {
 /** The host's answer to one request of the running code. */
 export type KernelReply = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: KernelCallError }
 
-/** Answers one request of the running code. `signal` aborts when the code is stopped or the process ends while the request is pending. */
+/** Answers one request of the running code. `signal` aborts when the code is stopped, or ends, while the request is pending. */
 export type KernelDispatch = (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<KernelReply>
 
 /** How a code kernel starts and talks to its Python session. */
 export interface CodeKernelOptions {
-  /** Interpreter path, or a function that resolves it when the process first starts. */
+  /** Interpreter path, or a function that resolves it when a process starts. */
   readonly python: string | (() => Promise<string>)
-  /** Working directory of the process; created when missing. */
+  /** Working directory of the process when a run names none; created when missing. */
   readonly cwd: string
   /** Answers the requests of the running code: tool calls, tool listings and started calls. */
   readonly dispatch: KernelDispatch
   /**
-   * Called when running code is told to stop (`ended` false), and when the process ends:
-   * reset, dispose, exit or kill (`ended` true), whether or not code is running.
-   * The run in progress returns, and a reset starts the new process, only after the promise settles.
+   * Called when running code is told to stop (`ended` false), and when the process ends (`ended` true),
+   * whether or not code is running. The run returns, and a new process starts, only after the promise settles.
    */
   readonly onStop?: (ended: boolean) => Promise<void>
 }
 
 /** Options for one run of code. */
 export interface KernelRunOptions {
+  /** Start a new process first; all variables are gone. */
   readonly reset?: boolean
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
+  /** Working directory, used when this run has to start the process; a process that runs already stays where it is. */
+  readonly cwd?: string
 }
 
 /** What one run of code produced. */
-export interface KernelRunResult {
+export interface KernelRunResult extends RunText {
+  /** The code ran to its end: no uncaught error, no stop, no crash. */
   readonly ok: boolean
-  /** Everything the process and its children wrote while the code ran, then the value of a final expression. */
-  readonly output: string
-  /** What the process wrote after the previous code had ended and before this code began, such as the output of background threads; absent when there was none. */
-  readonly lateOutput?: string
-  readonly error?: string
   /** The images the code handed over with show(), in order. */
   readonly images: readonly ResultImage[]
   /** Why the code was told to stop; absent when nobody stopped it. */
   readonly interrupted?: 'aborted' | 'timeout'
-  /** The process was started anew for this run because the previous one had ended; earlier variables are gone. */
-  readonly variablesLost: boolean
-  /** The process ended during this run: it exited, or did not finish after a stop and was killed. */
-  readonly ended: boolean
+  /** How the process ended while the code ran: a signal name or `exit code N`. The variables are gone. */
+  readonly crashed?: string
+  /** The code did not stop in time and was ended together with its process. The variables are gone. */
+  readonly killed?: true
+  /** How the previous process ended after its last run. Told once; the variables are gone. */
+  readonly crashedEarlier?: string
   readonly elapsedMs: number
 }
 
-interface ExitInfo {
-  readonly code: number | null
-  readonly signal: NodeJS.Signals | null
-}
+/** What kernel.py sends, one JSON object per line. */
+type KernelMessage =
+  | { readonly op: 'ready' }
+  | { readonly op: 'started'; readonly id: number }
+  | CallMessage
+  | { readonly op: 'image'; readonly name: string; readonly content_type: string; readonly data: string }
+  | { readonly op: 'done'; readonly id: number; readonly error: string | null }
 
-interface OutputScanner {
-  readonly begin: Buffer
-  readonly end: Buffer
-  readonly run: ActiveRun
-  phase: 'begin' | 'collect' | 'done'
-  pending: Buffer
-}
-
-interface PendingCall {
-  readonly id: unknown
-  readonly controller: AbortController
-  readonly dispatch: Promise<KernelReply>
-  stopping: boolean
-}
-
-interface ActiveRun {
+interface CallMessage {
+  readonly op: 'call'
   readonly id: number
-  readonly process: KernelProcess
-  readonly resolve: (result: KernelRunResult) => void
-  readonly variablesLost: boolean
-  readonly pendingCalls: Set<PendingCall>
-  readonly execStartedAt: number
-  started: boolean
-  done: boolean
-  error: string | null
-  outputEnded: boolean
-  stopReason?: 'aborted' | 'timeout'
-  settled: boolean
-  sigintSent: boolean
-  stopInitiated: boolean
-  killing: boolean
-  outputChunks: Buffer[]
-  lateTaken: boolean
-  lateOutput?: string
-  images: ResultImage[]
-  timeoutTimer?: NodeJS.Timeout
-  graceTimer?: NodeJS.Timeout
-  endTimer?: NodeJS.Timeout
-  abort?: AbortSignal
-  abortListener?: () => void
-  stopHook?: Promise<void>
+  readonly method: string
+  readonly params: Record<string, unknown>
+  /** The code has noticed the stop: this call belongs to its cleanup. */
+  readonly after_stop?: true
 }
 
 interface KernelProcess {
   readonly child: ChildProcess
   readonly input: Writable
-  readonly output: Readable
-  readonly errors: Readable
-  readonly messages: Readable
   readonly marker: string
-  readonly exited: Promise<ExitInfo>
-  readonly cleanupDone: Promise<void>
-  readonly resolveExited: (info: ExitInfo) => void
-  readonly resolveCleanup: () => void
-  alive: boolean
-  ready: boolean
-  ending: boolean
-  reportedEnd: boolean
-  exitSettled: boolean
-  outputEnded: boolean
-  messagesEnded: boolean
-  cleanupStarted: boolean
-  cleanupFinished: boolean
-  cleanupTimer?: NodeJS.Timeout
-  stderrTail: string
-  scanner: OutputScanner | null
-  onReady?: () => void
-  onStartFailure?: (detail: string) => void
-  endHook?: Promise<void>
+  /** The process has exited. */
+  readonly exited: Promise<void>
+  /** The process has exited and all of its output has been read. */
+  readonly closed: Promise<void>
 }
 
-function describeExit(info: ExitInfo): string {
-  if (info.code !== null) return `exited with code ${info.code}`
-  if (info.signal !== null) return `was killed by signal ${info.signal}`
-  return 'exited'
+interface PendingCall {
+  readonly id: number
+  readonly controller: AbortController
+  readonly answer: Promise<KernelReply>
+  /** The code no longer waits for this answer. */
+  abandoned: boolean
 }
 
-async function waitFor(promise: Promise<unknown>, ms: number): Promise<boolean> {
+interface ActiveRun {
+  readonly id: number
+  readonly process: KernelProcess
+  readonly startedAt: number
+  readonly resolve: (result: KernelRunResult) => void
+  readonly output: RunOutput
+  readonly images: ResultImage[]
+  readonly calls: Set<PendingCall>
+  /** The code has begun; before that a signal would not reach it. */
+  started: boolean
+  /** The code has ended. */
+  done: boolean
+  error: string | null
+  stopReason?: 'aborted' | 'timeout'
+  /** A stop is on its way: the calls the code waits for are being cancelled. */
+  interrupting: boolean
+  killed: boolean
+  settled: boolean
+  timeoutTimer?: NodeJS.Timeout
+  killTimer?: NodeJS.Timeout
+  outputTimer?: NodeJS.Timeout
+}
+
+/** Wait for a promise, but not longer than `ms`; tells whether it settled in time. */
+export async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined
   try {
     return await Promise.race([
       promise.then(() => true),
       new Promise<boolean>(resolve => {
-        timer = setTimeout(() => resolve(false), ms)
+        timer = setTimeout(() => resolve(false), Math.min(Math.max(ms, 0), MAX_TIMER_MS))
       }),
     ])
   } finally {
-    if (timer !== undefined) clearTimeout(timer)
+    clearTimeout(timer)
   }
+}
+
+/** Call `handle` with every complete line of a stream. A line can be long: an image is one line. */
+function onLines(stream: Readable, handle: (line: Buffer) => void): void {
+  let parts: Buffer[] = []
+  stream.on('data', (chunk: Buffer) => {
+    let start = 0
+    for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
+      const line = Buffer.concat([...parts, chunk.subarray(start, end)])
+      parts = []
+      start = end + 1
+      handle(line)
+    }
+    if (start < chunk.length) parts.push(chunk.subarray(start))
+  })
 }
 
 /** One persistent Python process. Runs are queued and executed one at a time. */
 export class CodeKernel {
-  private readonly python: string | (() => Promise<string>)
-  private readonly cwd: string
-  private readonly dispatch: KernelDispatch
-  private readonly onStop: ((ended: boolean) => Promise<void>) | undefined
-  /** How long stopped code may take to finish before the process is ended. */
-  private readonly graceMs = DEFAULT_GRACE_MS
+  private readonly options: CodeKernelOptions
+  /** How long code may take to end after a stop before its process is killed. */
+  private readonly killAfterMs = 60000
+  /** Aborted when the session ends. */
+  private readonly disposal = new AbortController()
   private queue: Promise<void> = Promise.resolve()
-  private disposed = false
-  private disposePromise?: Promise<void>
+  /** The process in use; null before the first run and once it has ended or was given up. */
   private proc: KernelProcess | null = null
-  private activeRun: ActiveRun | null = null
-  private lossPending = false
-  private nextExecId = 1
-  private lastEndHook: Promise<void> = Promise.resolve()
-  /** Output written outside every run, kept for the next run's result. */
-  private lateChunks: Buffer[] = []
+  private active: ActiveRun | null = null
+  private nextRun = 1
+  /** How the process ended after its last run, until a result has told it. */
+  private crashedEarlier: string | undefined
+  /** Settles when every onStop call so far has. */
+  private stopping: Promise<unknown> = Promise.resolve()
 
   constructor(options: CodeKernelOptions) {
-    this.python = options.python
-    this.cwd = options.cwd
-    this.dispatch = options.dispatch
-    this.onStop = options.onStop
+    this.options = options
   }
 
-  /** Run one cell in the session, queueing it behind earlier runs. */
+  /** Run code in the session, after the code it was given before. */
   run(code: string, options: KernelRunOptions = {}): Promise<KernelRunResult> {
     const result = this.queue.then(() => this.execute(code, options))
     this.queue = result.then(() => undefined, () => undefined)
     return result
   }
 
-  /** Stop the running code, drop queued runs and end the process. The object is not used afterwards. */
-  dispose(): Promise<void> {
-    if (this.disposePromise === undefined) this.disposePromise = this.disposeInternal()
-    return this.disposePromise
-  }
-
-  private async disposeInternal(): Promise<void> {
-    this.disposed = true
-    const active = this.activeRun
-    if (active !== null) this.requestStop(active, 'aborted')
+  /** End the process without waiting for the running code, and drop queued runs. The object is not used afterwards. */
+  async dispose(): Promise<void> {
+    this.disposal.abort()
+    if (this.active !== null) void this.killRun(this.active)
     await this.queue
-    const proc = this.proc
-    this.proc = null
-    if (proc !== null) await this.endProcess(proc)
-    await this.lastEndHook
+    if (this.proc !== null) await this.endProcess(this.proc)
+    await this.stopping
   }
 
   private async execute(code: string, options: KernelRunOptions): Promise<KernelRunResult> {
-    const notRun = (): KernelRunResult => ({
-      ok: false,
-      output: '',
-      error: NOT_RUN_ERROR,
-      images: [],
-      interrupted: 'aborted',
-      variablesLost: false,
-      ended: false,
-      elapsedMs: 0,
-    })
-    if (this.disposed || options.signal?.aborted) return notRun()
+    const signal = options.signal === undefined
+      ? this.disposal.signal
+      : AbortSignal.any([this.disposal.signal, options.signal])
+    const notRun: KernelRunResult = { ok: false, output: '', images: [], interrupted: 'aborted', elapsedMs: 0 }
+    if (signal.aborted) return notRun
     if (options.reset === true) {
-      this.lossPending = false
-      const existing = this.proc
-      this.proc = null
-      if (existing !== null) await this.endProcess(existing)
+      if (this.proc !== null) await this.endProcess(this.proc)
+      this.crashedEarlier = undefined
     }
-    let variablesLost = false
-    if (this.proc === null || !this.proc.alive) {
-      this.proc = null
-      await this.lastEndHook
-      if (this.disposed || options.signal?.aborted) return notRun()
-      const lost = this.lossPending
-      const started = await this.startProcess()
-      this.lossPending = false
-      this.proc = started
-      variablesLost = lost
+    let proc = this.proc
+    if (proc === null) {
+      await this.stopping
+      const python = await this.findPython(signal)
+      if (python === undefined) return notRun
+      proc = await this.startProcess(python, options.cwd ?? this.options.cwd)
+      this.proc = proc
     }
-    if (this.disposed || options.signal?.aborted) return notRun()
-    if (code.trim() === '') {
-      const lateOutput = this.takeLateText()
-      return {
-        ok: true,
-        output: '',
-        ...(lateOutput === undefined ? {} : { lateOutput }),
-        images: [],
-        variablesLost,
-        ended: false,
-        elapsedMs: 0,
-      }
-    }
-    const proc = this.proc
-    const id = this.nextExecId
-    this.nextExecId += 1
-    let resolveRun!: (result: KernelRunResult) => void
-    const result = new Promise<KernelRunResult>(resolve => { resolveRun = resolve })
-    const run: ActiveRun = {
-      id,
-      process: proc,
-      resolve: resolveRun,
-      variablesLost,
-      pendingCalls: new Set(),
-      execStartedAt: Date.now(),
-      started: false,
-      done: false,
-      error: null,
-      outputEnded: false,
-      settled: false,
-      sigintSent: false,
-      stopInitiated: false,
-      killing: false,
-      outputChunks: [],
-      lateTaken: false,
-      images: [],
-    }
-    proc.scanner = {
-      begin: Buffer.from(`\x1e${proc.marker} begin ${id}\n`, 'utf8'),
-      end: Buffer.from(`\x1e${proc.marker} end ${id}\n`, 'utf8'),
-      run,
-      phase: 'begin',
-      pending: Buffer.alloc(0),
-    }
-    this.activeRun = run
-    if (options.signal !== undefined) {
-      run.abort = options.signal
-      const listener = (): void => { this.requestStop(run, 'aborted') }
-      run.abortListener = listener
-      options.signal.addEventListener('abort', listener, { once: true })
-    }
-    proc.input.write(`${JSON.stringify({ op: 'exec', id, code, marker: proc.marker })}\n`)
-    if (options.timeoutMs !== undefined) {
-      const delay = Math.min(options.timeoutMs, MAX_TIMER_MS)
-      run.timeoutTimer = setTimeout(() => {
-        run.timeoutTimer = undefined
-        this.requestStop(run, 'timeout')
-      }, delay)
-    }
-    return result
+    if (signal.aborted) return notRun
+    const earlier = this.crashedEarlier === undefined ? {} : { crashedEarlier: this.crashedEarlier }
+    this.crashedEarlier = undefined
+    if (code.trim() === '') return { ok: true, output: '', images: [], ...earlier, elapsedMs: 0 }
+    return { ...await this.runCode(proc, code, signal, options.timeoutMs), ...earlier }
   }
 
-  private async startProcess(): Promise<KernelProcess> {
-    const python = typeof this.python === 'function' ? await this.python() : this.python
-    await mkdir(this.cwd, { recursive: true })
+  /** The interpreter, or undefined when the run is stopped first: its environment can take minutes to create. */
+  private async findPython(signal: AbortSignal): Promise<string | undefined> {
+    const { python } = this.options
+    if (typeof python === 'string') return python
+    let stop!: () => void
+    const stopped = new Promise<undefined>(resolve => { stop = () => resolve(undefined) })
+    signal.addEventListener('abort', stop)
+    try {
+      return await Promise.race([python(), stopped])
+    } finally {
+      signal.removeEventListener('abort', stop)
+    }
+  }
+
+  private async startProcess(python: string, cwd: string): Promise<KernelProcess> {
+    await mkdir(cwd, { recursive: true })
     const child = spawn(python, ['-u', KERNEL_SCRIPT], {
-      cwd: this.cwd,
+      cwd,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     })
-    const stdio = child.stdio as (Readable | Writable | null)[]
-    const input = stdio[3] as Writable
-    const output = stdio[1] as Readable
-    const errors = stdio[2] as Readable
-    const messages = stdio[4] as Readable
-    let resolveExited!: (info: ExitInfo) => void
-    const exited = new Promise<ExitInfo>(resolve => { resolveExited = resolve })
-    let resolveCleanup!: () => void
-    const cleanupDone = new Promise<void>(resolve => { resolveCleanup = resolve })
+    const [, output, errors, input, messages] = child.stdio as unknown as [null, Readable, Readable, Writable, Readable]
+    // A process that dies breaks its pipes; an unhandled stream error would end the host.
+    for (const stream of [output, errors, input, messages]) stream.on('error', () => undefined)
     const proc: KernelProcess = {
       child,
       input,
-      output,
-      errors,
-      messages,
       marker: randomBytes(16).toString('hex'),
-      exited,
-      cleanupDone,
-      resolveExited,
-      resolveCleanup,
-      alive: true,
-      ready: false,
-      ending: false,
-      reportedEnd: false,
-      exitSettled: false,
-      outputEnded: false,
-      messagesEnded: false,
-      cleanupStarted: false,
-      cleanupFinished: false,
-      stderrTail: '',
-      scanner: null,
+      exited: new Promise(resolve => { child.once('exit', () => resolve()) }),
+      closed: new Promise(resolve => { child.once('close', () => resolve()) }),
     }
-    this.attachProcess(proc)
+    const ready = Promise.withResolvers<void>()
+    let errorText = ''
+    errors.on('data', (chunk: Buffer) => { errorText = (errorText + chunk.toString()).slice(-STDERR_TAIL_LENGTH) })
+    output.on('data', (chunk: Buffer) => { this.handleOutput(proc, chunk) })
+    onLines(messages, line => {
+      let message: KernelMessage
+      try {
+        message = JSON.parse(line.toString()) as KernelMessage
+      } catch {
+        return
+      }
+      if (message.op === 'ready') ready.resolve()
+      else this.handleMessage(proc, message)
+    })
+    child.on('error', error => ready.reject(error))
+    child.on('exit', (code, signal) => {
+      const reason = signal ?? `exit code ${code}`
+      ready.reject(new Error(reason))
+      const drain = setTimeout(() => {
+        for (const stream of [output, errors, input, messages]) stream.destroy()
+      }, EXIT_WAIT_MS)
+      child.once('close', () => clearTimeout(drain))
+      if (this.proc === proc) void this.handleCrash(proc, reason)
+    })
+    const timer = setTimeout(
+      () => ready.reject(new Error(`timed out after ${READY_TIMEOUT_MS / 1000} seconds`)),
+      READY_TIMEOUT_MS,
+    )
     try {
-      await this.waitForReady(proc)
+      await ready.promise
     } catch (error) {
-      await this.stopFailedStart(proc)
-      const detail = proc.stderrTail.length > 0 ? proc.stderrTail : (error as Error).message
-      throw new ForgeError('FORGE_CODE_KERNEL', `the Python session did not start: ${detail}`)
+      child.kill('SIGKILL')
+      if (child.pid !== undefined) await settlesWithin(proc.closed, KILL_WAIT_MS)
+      const reason = errorText.trim() === '' ? (error as Error).message : errorText.trim()
+      throw new ForgeError('FORGE_CODE_KERNEL', `the Python session did not start: ${reason}`)
+    } finally {
+      clearTimeout(timer)
     }
     return proc
   }
 
-  private attachProcess(proc: KernelProcess): void {
-    const ignore = (): void => undefined
-    proc.child.on('error', error => { this.handleProcessError(proc, error) })
-    proc.output.on('error', ignore)
-    proc.errors.on('error', ignore)
-    proc.input.on('error', ignore)
-    proc.messages.on('error', ignore)
-    proc.errors.on('data', chunk => {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
-      proc.stderrTail = (proc.stderrTail + text).slice(-STDERR_TAIL_LENGTH)
-    })
-    proc.output.on('data', chunk => {
-      this.feedOutput(proc, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
-    })
-    let pending: Buffer[] = []
-    let pendingBytes = 0
-    proc.messages.on('data', chunk => {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      let start = 0
-      while (start < buffer.length) {
-        const newline = buffer.indexOf(10, start)
-        if (newline === -1) {
-          const piece = buffer.subarray(start)
-          pending.push(piece)
-          pendingBytes += piece.length
-          return
-        }
-        const piece = buffer.subarray(start, newline)
-        let line: Buffer
-        if (pending.length === 0) {
-          line = piece
-        } else {
-          pending.push(piece)
-          pendingBytes += piece.length
-          line = Buffer.concat(pending, pendingBytes)
-          pending = []
-          pendingBytes = 0
-        }
-        start = newline + 1
-        let message: unknown
-        try {
-          message = JSON.parse(line.toString('utf8'))
-        } catch {
-          continue
-        }
-        this.handleMessage(proc, message)
-      }
-    })
-    const outputEnded = (): void => {
-      proc.outputEnded = true
-      this.maybeFinishCleanup(proc)
-    }
-    const messagesEnded = (): void => {
-      proc.messagesEnded = true
-      this.maybeFinishCleanup(proc)
-    }
-    proc.output.on('end', outputEnded)
-    proc.output.on('close', outputEnded)
-    proc.messages.on('end', messagesEnded)
-    proc.messages.on('close', messagesEnded)
-    proc.child.on('exit', (code, signal) => { this.handleExit(proc, { code, signal }) })
-  }
-
-  private waitForReady(proc: KernelProcess): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
-      let settled = false
-      let timer: NodeJS.Timeout | undefined
-      const finish = (error?: Error): void => {
-        if (settled) return
-        settled = true
-        if (timer !== undefined) clearTimeout(timer)
-        proc.onReady = undefined
-        proc.onStartFailure = undefined
-        if (error === undefined) resolve()
-        else reject(error)
-      }
-      timer = setTimeout(
-        () => finish(new Error(`timed out after ${READY_TIMEOUT_MS / 1000} seconds`)),
-        READY_TIMEOUT_MS,
-      )
-      proc.onReady = () => finish()
-      proc.onStartFailure = detail => finish(new Error(detail))
-    })
-  }
-
-  private handleMessage(proc: KernelProcess, message: unknown): void {
-    if (typeof message !== 'object' || message === null) return
-    const record = message as Record<string, unknown>
-    if (record.op === 'ready') {
-      if (!proc.ready) {
-        proc.ready = true
-        proc.onReady?.()
-      }
-      return
-    }
-    const run = this.activeRun
-    if (run === null || run.process !== proc || run.settled || run.killing) return
-    if (record.op === 'started' && record.id === run.id) {
-      if (!run.started) {
-        run.started = true
-        if (run.stopReason !== undefined) this.initiateStop(run)
-      }
-      return
-    }
-    if (record.op === 'call') {
-      this.handleCall(run, record)
-      return
-    }
-    if (record.op === 'image') {
-      run.images.push({
-        name: typeof record.name === 'string' ? record.name : '',
-        contentType: typeof record.content_type === 'string' ? record.content_type : '',
-        data: Buffer.from(typeof record.data === 'string' ? record.data : '', 'base64'),
-      })
-      return
-    }
-    if (record.op === 'done' && record.id === run.id) {
-      run.done = true
-      run.error = typeof record.error === 'string' ? record.error : null
-      if (run.timeoutTimer !== undefined) {
-        clearTimeout(run.timeoutTimer)
-        run.timeoutTimer = undefined
-      }
-      if (run.outputEnded) {
-        this.finishDone(run)
-        return
-      }
-      if (run.endTimer === undefined) {
-        run.endTimer = setTimeout(() => {
-          run.endTimer = undefined
-          this.finishDone(run)
-        }, END_MARKER_WAIT_MS)
-      }
-    }
-  }
-
-  private feedOutput(proc: KernelProcess, chunk: Buffer): void {
-    const scanner = proc.scanner
-    if (scanner === null || scanner.phase === 'done') {
-      this.lateChunks.push(chunk)
-      return
-    }
-    const data = scanner.pending.length === 0 ? chunk : Buffer.concat([scanner.pending, chunk])
-    scanner.pending = Buffer.alloc(0)
-    if (scanner.phase === 'begin') {
-      const index = data.indexOf(scanner.begin)
-      if (index === -1) {
-        const keep = scanner.begin.length - 1
-        if (data.length > keep) {
-          this.lateChunks.push(data.subarray(0, data.length - keep))
-          scanner.pending = data.subarray(data.length - keep)
-        } else {
-          scanner.pending = data
-        }
-        return
-      }
-      if (index > 0) this.lateChunks.push(data.subarray(0, index))
-      this.takeLateOutput(scanner.run)
-      const rest = data.subarray(index + scanner.begin.length)
-      scanner.phase = 'collect'
-      if (rest.length === 0) return
-      this.feedOutput(proc, rest)
-      return
-    }
-    const index = data.indexOf(scanner.end)
-    if (index === -1) {
-      const keep = scanner.end.length - 1
-      if (data.length > keep) {
-        scanner.run.outputChunks.push(data.subarray(0, data.length - keep))
-        scanner.pending = data.subarray(data.length - keep)
-      } else {
-        scanner.pending = data
-      }
-      return
-    }
-    if (index > 0) scanner.run.outputChunks.push(data.subarray(0, index))
-    scanner.phase = 'done'
-    scanner.pending = Buffer.alloc(0)
-    scanner.run.outputEnded = true
-    const rest = data.subarray(index + scanner.end.length)
-    if (rest.length > 0) this.lateChunks.push(rest)
-    if (scanner.run.done && !scanner.run.settled) this.finishDone(scanner.run)
-  }
-
-  private takeOutput(run: ActiveRun): string {
-    const proc = run.process
-    const scanner = proc.scanner
-    if (scanner !== null && scanner.run === run) {
-      if (scanner.phase === 'collect') run.outputChunks.push(scanner.pending)
-      if (scanner.phase === 'begin') this.lateChunks.push(scanner.pending)
-      proc.scanner = null
-    }
-    this.takeLateOutput(run)
-    return Buffer.concat(run.outputChunks).toString('utf8')
-  }
-
-  /** Give a run the output written before it began, once. */
-  private takeLateOutput(run: ActiveRun): void {
-    if (run.lateTaken) return
-    run.lateTaken = true
-    const text = this.takeLateText()
-    if (text !== undefined) run.lateOutput = text
-  }
-
-  private takeLateText(): string | undefined {
-    if (this.lateChunks.length === 0) return undefined
-    const text = Buffer.concat(this.lateChunks).toString('utf8')
-    this.lateChunks = []
-    return text.length === 0 ? undefined : text
-  }
-
-  private releaseRun(run: ActiveRun): void {
-    if (run.timeoutTimer !== undefined) {
-      clearTimeout(run.timeoutTimer)
-      run.timeoutTimer = undefined
-    }
-    if (run.graceTimer !== undefined) {
-      clearTimeout(run.graceTimer)
-      run.graceTimer = undefined
-    }
-    if (run.endTimer !== undefined) {
-      clearTimeout(run.endTimer)
-      run.endTimer = undefined
-    }
-    if (run.abort !== undefined && run.abortListener !== undefined) {
-      run.abort.removeEventListener('abort', run.abortListener)
-    }
-    run.abort = undefined
-    run.abortListener = undefined
-    if (this.activeRun === run) this.activeRun = null
-  }
-
-  private callOnStop(ended: boolean): Promise<void> {
-    const hook = this.onStop
-    if (hook === undefined) return Promise.resolve()
-    try {
-      return Promise.resolve(hook(ended)).catch(() => undefined)
-    } catch {
-      return Promise.resolve()
-    }
-  }
-
-  private notifyEnded(proc: KernelProcess): Promise<void> {
-    if (proc.endHook === undefined) {
-      const hook = this.callOnStop(true)
-      proc.endHook = hook
-      this.lastEndHook = Promise.all([this.lastEndHook, hook]).then(() => undefined)
-    }
-    return proc.endHook
-  }
-
-  private settleRun(run: ActiveRun, result: KernelRunResult): void {
-    const hooks: Promise<void>[] = []
-    if (run.stopHook !== undefined) hooks.push(run.stopHook)
-    if (run.process.endHook !== undefined) hooks.push(run.process.endHook)
-    if (hooks.length === 0) {
-      run.resolve(result)
-      return
-    }
-    void Promise.all(hooks).then(() => { run.resolve(result) })
-  }
-
-  private finishDone(run: ActiveRun): void {
-    if (run.settled || run.killing) return
-    run.settled = true
-    const output = this.takeOutput(run)
-    this.releaseRun(run)
-    const result: KernelRunResult = {
-      ok: run.error === null,
-      output,
-      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
-      ...(run.error === null ? {} : { error: run.error }),
-      images: [...run.images],
-      ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
-      variablesLost: run.variablesLost,
-      ended: !run.process.alive,
-      elapsedMs: Date.now() - run.execStartedAt,
-    }
-    this.settleRun(run, result)
-  }
-
-  private finishCrash(run: ActiveRun, info: ExitInfo): void {
-    if (run.settled) return
-    run.settled = true
-    const output = this.takeOutput(run)
-    this.releaseRun(run)
-    const detail = info.code !== null ? `code ${info.code}` : `signal ${info.signal ?? 'unknown'}`
-    const result: KernelRunResult = {
-      ok: false,
-      output,
-      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
-      error: `the Python session exited (${detail}); its variables are gone`,
-      images: [...run.images],
-      ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
-      variablesLost: run.variablesLost,
-      ended: true,
-      elapsedMs: Date.now() - run.execStartedAt,
-    }
-    this.settleRun(run, result)
-  }
-
-  private finishKilled(run: ActiveRun): void {
-    if (run.settled) return
-    run.settled = true
-    const proc = run.process
-    const output = this.takeOutput(run)
-    this.releaseRun(run)
-    if (this.proc === proc) this.proc = null
-    proc.reportedEnd = true
-    this.lossPending = true
-    const result: KernelRunResult = {
-      ok: false,
-      output,
-      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
-      error: NOT_STOPPED_ERROR,
-      images: [...run.images],
-      ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
-      variablesLost: run.variablesLost,
-      ended: true,
-      elapsedMs: Date.now() - run.execStartedAt,
-    }
-    this.settleRun(run, result)
-  }
-
-  private requestStop(run: ActiveRun, reason: 'aborted' | 'timeout'): void {
-    if (run.settled) return
-    if (run.stopReason === undefined) run.stopReason = reason
-    if (run.timeoutTimer !== undefined) {
-      clearTimeout(run.timeoutTimer)
-      run.timeoutTimer = undefined
-    }
-    if (run.started) this.initiateStop(run)
-  }
-
-  private initiateStop(run: ActiveRun): void {
-    if (run.settled || run.stopInitiated) return
-    run.stopInitiated = true
-    const stopHook = this.callOnStop(false)
-    run.stopHook = stopHook
-    const pending = [...run.pendingCalls]
-    if (pending.length === 0) {
-      this.sendSigint(run)
-      return
-    }
-    for (const call of pending) {
-      call.stopping = true
-      call.controller.abort()
-    }
-    void Promise.all([...pending.map(call => call.dispatch), stopHook]).then(() => {
-      if (run.settled) return
-      const proc = run.process
-      if (!proc.alive) return
-      for (const call of pending) {
-        run.pendingCalls.delete(call)
-        this.writeReply(proc, call.id, {
-          ok: false,
-          error: { kind: 'interrupted', message: 'the code was stopped' },
-        })
-      }
-      this.startGraceTimer(run)
-    })
-  }
-
-  private async abortPendingCalls(run: ActiveRun): Promise<void> {
-    const pending = [...run.pendingCalls]
-    for (const call of pending) {
-      call.stopping = true
-      call.controller.abort()
-    }
-    await Promise.all(pending.map(call => call.dispatch))
-    for (const call of pending) run.pendingCalls.delete(call)
-  }
-
-  private handleCall(run: ActiveRun, record: Record<string, unknown>): void {
-    const id = record.id
-    if (run.stopReason !== undefined && record.after_stop !== true) {
-      this.writeReply(run.process, id, {
-        ok: false,
-        error: { kind: 'interrupted', message: 'the code was stopped' },
-      })
-      return
-    }
-    const method = typeof record.method === 'string' ? record.method : ''
-    const rawParams = record.params
-    const params = typeof rawParams === 'object' && rawParams !== null && !Array.isArray(rawParams)
-      ? rawParams as Record<string, unknown>
-      : {}
-    const controller = new AbortController()
-    const pending: PendingCall = {
-      id,
-      controller,
-      dispatch: this.dispatchCall(method, params, controller.signal),
-      stopping: false,
-    }
-    run.pendingCalls.add(pending)
-    void pending.dispatch.then(reply => {
-      if (pending.stopping) return
-      run.pendingCalls.delete(pending)
-      if (!run.settled && run.process.alive) this.writeReply(run.process, pending.id, reply)
-    })
-  }
-
-  private async dispatchCall(
-    method: string,
-    params: Record<string, unknown>,
+  private runCode(
+    proc: KernelProcess,
+    code: string,
     signal: AbortSignal,
-  ): Promise<KernelReply> {
+    timeoutMs: number | undefined,
+  ): Promise<KernelRunResult> {
+    const id = this.nextRun
+    this.nextRun += 1
+    const { promise, resolve } = Promise.withResolvers<KernelRunResult>()
+    const run: ActiveRun = {
+      id,
+      process: proc,
+      startedAt: Date.now(),
+      resolve,
+      output: new RunOutput(`\x1e${proc.marker} begin ${id}\n`, `\x1e${proc.marker} end ${id}\n`),
+      images: [],
+      calls: new Set(),
+      started: false,
+      done: false,
+      error: null,
+      interrupting: false,
+      killed: false,
+      settled: false,
+    }
+    this.active = run
+    const stop = (): void => { this.requestStop(run, 'aborted') }
+    signal.addEventListener('abort', stop)
+    if (timeoutMs !== undefined) {
+      run.timeoutTimer = setTimeout(() => { this.requestStop(run, 'timeout') }, Math.min(timeoutMs, MAX_TIMER_MS))
+    }
+    proc.input.write(`${JSON.stringify({ op: 'exec', id, code, marker: proc.marker })}\n`)
+    return promise.finally(() => {
+      signal.removeEventListener('abort', stop)
+      clearTimeout(run.timeoutTimer)
+      clearTimeout(run.killTimer)
+      clearTimeout(run.outputTimer)
+    })
+  }
+
+  private handleOutput(proc: KernelProcess, chunk: Buffer): void {
+    const run = this.active
+    if (run === null || run.process !== proc) return
+    run.output.feed(chunk)
+    if (run.done && run.output.ended) void this.finish(run)
+  }
+
+  private handleMessage(proc: KernelProcess, message: Exclude<KernelMessage, { op: 'ready' }>): void {
+    const run = this.active
+    if (run === null || run.process !== proc || run.killed) return
+    if (message.op === 'started' && message.id === run.id) {
+      run.started = true
+      if (run.stopReason !== undefined) void this.interrupt(run)
+    } else if (message.op === 'call') {
+      this.handleCall(run, message)
+    } else if (message.op === 'image' && run.started && !run.done) {
+      run.images.push({
+        name: message.name,
+        contentType: message.content_type,
+        data: Buffer.from(message.data, 'base64'),
+      })
+    } else if (message.op === 'done' && message.id === run.id) {
+      run.done = true
+      run.error = message.error
+      if (run.output.ended) void this.finish(run)
+      else run.outputTimer = setTimeout(() => { void this.finish(run) }, OUTPUT_WAIT_MS)
+    }
+  }
+
+  private handleCall(run: ActiveRun, message: CallMessage): void {
+    // Sent before the code noticed the stop: it no longer waits for this call.
+    if (run.stopReason !== undefined && message.after_stop !== true) {
+      this.reply(run.process, message.id, INTERRUPTED)
+      return
+    }
+    const controller = new AbortController()
+    const call: PendingCall = {
+      id: message.id,
+      controller,
+      answer: this.answer(message, controller.signal),
+      abandoned: false,
+    }
+    run.calls.add(call)
+    void call.answer.then(answer => {
+      if (call.abandoned) return
+      run.calls.delete(call)
+      this.reply(run.process, call.id, answer)
+    })
+  }
+
+  private async answer({ method, params }: CallMessage, signal: AbortSignal): Promise<KernelReply> {
+    const source = {
+      ...(typeof params['skill'] === 'string' ? { skill: params['skill'] } : {}),
+      ...(typeof params['tool'] === 'string' ? { tool: params['tool'] } : {}),
+    }
     try {
-      const reply = await this.dispatch(method, params, signal)
-      if (reply.ok) return reply
-      return { ok: false, error: this.withCallSource(reply.error, params) }
+      const reply = await this.options.dispatch(method, params, signal)
+      return reply.ok ? reply : { ok: false, error: { ...source, ...reply.error } }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      return {
-        ok: false,
-        error: this.withCallSource({ kind: 'failed', code: 'FORGE_INTERNAL', message }, params),
-      }
+      return { ok: false, error: { kind: 'failed', code: 'FORGE_INTERNAL', message, ...source } }
     }
   }
 
-  private withCallSource(error: KernelCallError, params: Record<string, unknown>): KernelCallError {
-    const skill = typeof error.skill === 'string'
-      ? error.skill
-      : typeof params.skill === 'string' ? params.skill : undefined
-    const tool = typeof error.tool === 'string'
-      ? error.tool
-      : typeof params.tool === 'string' ? params.tool : undefined
-    return {
-      ...error,
-      ...(skill === undefined ? {} : { skill }),
-      ...(tool === undefined ? {} : { tool }),
+  private reply(proc: KernelProcess, id: number, reply: KernelReply): void {
+    proc.input.write(`${JSON.stringify({ op: 'reply', id, ...reply })}\n`)
+  }
+
+  /** Stop the running code. A stop that follows an earlier one also ends the cleanup of the code. */
+  private requestStop(run: ActiveRun, reason: 'aborted' | 'timeout'): void {
+    if (run.done || run.settled) return
+    run.stopReason ??= reason
+    clearTimeout(run.timeoutTimer)
+    run.killTimer ??= setTimeout(() => { void this.killRun(run) }, this.killAfterMs)
+    if (run.started) void this.interrupt(run)
+  }
+
+  /** Raise KeyboardInterrupt in the code: at once, or when the tool calls it waits for have ended. */
+  private async interrupt(run: ActiveRun): Promise<void> {
+    if (run.interrupting) return
+    const calls = this.abandonCalls(run)
+    const stopped = this.notifyStop(false)
+    if (calls.length === 0) {
+      // Not SIGINT: a shell command run with os.system() makes Python miss it.
+      run.process.child.kill('SIGUSR1')
+      return
+    }
+    run.interrupting = true
+    await Promise.all([stopped, ...calls.map(call => call.answer)])
+    run.interrupting = false
+    for (const call of calls) {
+      run.calls.delete(call)
+      this.reply(run.process, call.id, INTERRUPTED)
     }
   }
 
-  private writeReply(proc: KernelProcess, id: unknown, reply: KernelReply): void {
-    if (!proc.alive || proc.input.destroyed || proc.input.writableEnded) return
-    const message = reply.ok
-      ? { op: 'reply', id, ok: true, value: reply.value }
-      : { op: 'reply', id, ok: false, error: reply.error }
-    try {
-      proc.input.write(`${JSON.stringify(message)}\n`)
-    } catch {
-      // A write to a process that just exited is handled by its exit.
+  /** End a run that does not stop, or is not waited for, together with its process. */
+  private async killRun(run: ActiveRun): Promise<void> {
+    if (run.done || run.settled || run.killed) return
+    run.killed = true
+    this.proc = null
+    this.abandonCalls(run)
+    void this.notifyStop(true)
+    run.process.child.kill('SIGKILL')
+    await settlesWithin(run.process.closed, KILL_WAIT_MS)
+    await this.finish(run, { killed: true })
+  }
+
+  /** The process ended by itself. Running code returns with it; otherwise the next result tells. */
+  private async handleCrash(proc: KernelProcess, reason: string): Promise<void> {
+    this.proc = null
+    void this.notifyStop(true)
+    const run = this.active
+    if (run === null) {
+      this.crashedEarlier = reason
+      return
     }
+    await proc.closed
+    if (run.done) this.crashedEarlier = reason
+    await this.finish(run, run.done ? {} : { crashed: reason })
   }
 
-  private sendSigint(run: ActiveRun): void {
-    if (run.sigintSent || run.settled) return
-    if (run.process.alive) run.process.child.kill('SIGINT')
-    run.sigintSent = true
-    this.startGraceTimer(run)
+  private async finish(run: ActiveRun, end: Pick<KernelRunResult, 'crashed' | 'killed'> = {}): Promise<void> {
+    if (run.settled) return
+    run.settled = true
+    this.active = null
+    const elapsedMs = Date.now() - run.startedAt
+    const text = run.output.close(run.error)
+    await Promise.all(this.abandonCalls(run).map(call => call.answer))
+    await this.stopping
+    run.resolve({
+      ok: run.done && run.error === null && run.stopReason === undefined,
+      ...text,
+      images: run.images,
+      ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
+      ...end,
+      elapsedMs,
+    })
   }
 
-  private startGraceTimer(run: ActiveRun): void {
-    if (run.settled || run.graceTimer !== undefined) return
-    run.graceTimer = setTimeout(() => {
-      run.graceTimer = undefined
-      this.handleGrace(run)
-    }, this.graceMs)
-  }
-
-  private handleGrace(run: ActiveRun): void {
-    if (run.settled || run.done || !run.process.alive || run.killing) return
-    run.killing = true
-    const proc = run.process
-    const pending = [...run.pendingCalls]
-    for (const call of pending) {
-      call.stopping = true
+  /** Abort the calls the code waits for; they end when the host has cancelled them. */
+  private abandonCalls(run: ActiveRun): PendingCall[] {
+    const calls = [...run.calls]
+    for (const call of calls) {
+      call.abandoned = true
       call.controller.abort()
     }
-    if (this.proc === proc) this.proc = null
-    proc.reportedEnd = true
-    this.lossPending = true
-    if (proc.alive) proc.child.kill('SIGKILL')
-    void Promise.all([
-      proc.exited,
-      ...pending.map(call => call.dispatch),
-    ]).then(() => {
-      for (const call of pending) run.pendingCalls.delete(call)
-      if (run.settled) return
-      this.finishKilled(run)
-    })
+    return calls
   }
 
-  private handleExit(proc: KernelProcess, info: ExitInfo): void {
-    proc.alive = false
-    if (!proc.exitSettled) {
-      proc.exitSettled = true
-      proc.resolveExited(info)
-    }
-    this.beginCleanup(proc)
-    void this.notifyEnded(proc)
-    if (!proc.ready) {
-      proc.onStartFailure?.(describeExit(info))
-      return
-    }
-    if (proc.ending || proc.reportedEnd) {
-      if (this.proc === proc) this.proc = null
-      return
-    }
-    if (this.proc === proc) this.proc = null
-    this.lossPending = true
-    const run = this.activeRun
-    if (run === null || run.process !== proc || run.settled || run.killing) return
-    void proc.cleanupDone.then(async () => {
-      if (run.settled) return
-      await this.abortPendingCalls(run)
-      if (run.settled) return
-      if (run.done) this.finishDone(run)
-      else this.finishCrash(run, info)
-    })
+  private notifyStop(ended: boolean): Promise<void> {
+    const hook = this.options.onStop?.(ended).catch(() => undefined) ?? Promise.resolve()
+    this.stopping = Promise.all([this.stopping, hook])
+    return hook
   }
 
-  private handleProcessError(proc: KernelProcess, error: Error): void {
-    if (proc.ready) return
-    proc.alive = false
-    if (!proc.exitSettled) {
-      proc.exitSettled = true
-      proc.resolveExited({ code: null, signal: null })
-    }
-    this.finishCleanup(proc)
-    proc.onStartFailure?.(error.message)
-  }
-
-  private beginCleanup(proc: KernelProcess): void {
-    if (proc.cleanupStarted || proc.cleanupFinished) return
-    proc.cleanupStarted = true
-    if (proc.outputEnded && proc.messagesEnded) {
-      this.finishCleanup(proc)
-      return
-    }
-    proc.cleanupTimer = setTimeout(() => {
-      proc.cleanupTimer = undefined
-      this.finishCleanup(proc)
-    }, STREAM_DRAIN_MS)
-  }
-
-  private maybeFinishCleanup(proc: KernelProcess): void {
-    if (!proc.cleanupStarted || proc.cleanupFinished) return
-    if (!proc.outputEnded || !proc.messagesEnded) return
-    if (proc.cleanupTimer !== undefined) {
-      clearTimeout(proc.cleanupTimer)
-      proc.cleanupTimer = undefined
-    }
-    this.finishCleanup(proc)
-  }
-
-  private finishCleanup(proc: KernelProcess): void {
-    if (proc.cleanupFinished) return
-    proc.cleanupFinished = true
-    if (proc.cleanupTimer !== undefined) {
-      clearTimeout(proc.cleanupTimer)
-      proc.cleanupTimer = undefined
-    }
-    this.destroyStreams(proc)
-    proc.resolveCleanup()
-  }
-
-  private destroyStreams(proc: KernelProcess): void {
-    proc.output.destroy()
-    proc.errors.destroy()
-    proc.input.destroy()
-    proc.messages.destroy()
-  }
-
+  /** End the process between two runs: Python exits when its input closes, and is killed when it does not. */
   private async endProcess(proc: KernelProcess): Promise<void> {
-    proc.ending = true
-    const hook = this.notifyEnded(proc)
-    if (proc.alive) {
-      proc.input.end()
-      const exited = await waitFor(proc.exited, STREAM_DRAIN_MS)
-      if (!exited && proc.alive) {
-        proc.child.kill('SIGKILL')
-        await waitFor(proc.exited, STREAM_DRAIN_MS)
-      }
+    this.proc = null
+    void this.notifyStop(true)
+    proc.input.end()
+    if (!await settlesWithin(proc.exited, EXIT_WAIT_MS)) {
+      proc.child.kill('SIGKILL')
+      await settlesWithin(proc.exited, KILL_WAIT_MS)
     }
-    if (!proc.cleanupFinished) {
-      if (proc.alive) this.finishCleanup(proc)
-      else await proc.cleanupDone
-    }
-    await proc.cleanupDone
-    await hook
-  }
-
-  private async stopFailedStart(proc: KernelProcess): Promise<void> {
-    proc.ending = true
-    if (proc.alive) proc.child.kill('SIGKILL')
-    const exited = await waitFor(proc.exited, STREAM_DRAIN_MS)
-    if (!exited) {
-      proc.alive = false
-      if (!proc.exitSettled) {
-        proc.exitSettled = true
-        proc.resolveExited({ code: null, signal: null })
-      }
-      this.finishCleanup(proc)
-    } else if (!proc.cleanupFinished) {
-      await proc.cleanupDone
-    }
-    await proc.cleanupDone
+    await this.stopping
   }
 }

@@ -16,14 +16,6 @@ interface ErrorFields {
   readonly details?: unknown
 }
 
-const REFUSAL_CODES = new Set<string>([
-  'FORGE_TOOL_GATEWAY_BUSY',
-  'FORGE_TOOL_ACTION_ADMISSION_REJECTED',
-  'FORGE_TOOL_ENDPOINT_UNKNOWN',
-  'FORGE_TOOL_OPERATION_NOT_FOUND',
-  'FORGE_TOOL_ENDPOINT_UNAVAILABLE',
-])
-
 /** Outcome of a call answered in the dispatch response: what `toolCall(..., { wait: false })` returned for a query. */
 export function queryOutcome(dispatched: Record<string, unknown>): ToolOutcome {
   const payload = asRecord(dispatched['data'])
@@ -127,23 +119,14 @@ export function dispatchErrorOutcome(error: unknown, semantics: string | undefin
     if (fields.code !== undefined && fields.code.includes('OUTCOME_UNKNOWN')) {
       return unknownOutcome(fields.code, fields.message ?? explanation)
     }
-    if (fields.code !== undefined && REFUSAL_CODES.has(fields.code)) {
-      return failedFromBody(fields, explanation)
+    if (semantics !== 'query' && !refusedBeforeDispatch(error)) return unknownOutcome(undefined, explanation)
+    if (error.body !== undefined) return failedOutcome(fields, explanation)
+    return {
+      kind: 'failed',
+      code: 'FORGE_GATEWAY_UNREACHABLE',
+      message: explanation,
+      retryable: error.httpStatus === undefined || error.httpStatus >= 500,
     }
-    if (semantics === 'query') {
-      if (error.body !== undefined) return failedFromBody(fields, explanation)
-      return {
-        kind: 'failed',
-        code: 'FORGE_GATEWAY_UNREACHABLE',
-        message: explanation,
-        retryable: error.httpStatus === undefined || error.httpStatus >= 500,
-      }
-    }
-    if (error.httpStatus !== undefined && error.httpStatus >= 400 && error.httpStatus <= 499) {
-      if (error.body !== undefined) return failedFromBody(fields, explanation)
-      return { kind: 'failed', code: 'FORGE_GATEWAY_UNREACHABLE', message: explanation, retryable: false }
-    }
-    return unknownOutcome(undefined, explanation)
   }
 
   if (error instanceof ForgeError) {
@@ -157,15 +140,14 @@ export function dispatchErrorOutcome(error: unknown, semantics: string | undefin
   return unknownOutcome(undefined, message)
 }
 
-/**
- * The invocation a failed dispatch response named, when the call may have been dispatched:
- * any response but a refusal before dispatch. Such a call is followed to its end.
- */
+/** Whether the Gateway refused an action or session without sending it on: HTTP 4xx, or its own answer with HTTP 503. */
+function refusedBeforeDispatch({ httpStatus = 0, body }: GatewayRequestError): boolean {
+  return (httpStatus >= 400 && httpStatus <= 499) || (httpStatus === 503 && body !== undefined)
+}
+
+/** The invocation a failed dispatch response named. Such a call may have been dispatched and is followed to its end. */
 export function receiptInvocationId(error: unknown): string | undefined {
-  if (!(error instanceof GatewayRequestError) || error.invocationId === undefined) return undefined
-  const code = readError(error.body).code
-  if (code !== undefined && REFUSAL_CODES.has(code)) return undefined
-  return error.invocationId
+  return error instanceof GatewayRequestError ? error.invocationId : undefined
 }
 
 /** Outcome of a call followed through the invocation its failed dispatch named: an unknown outcome in that response wins. */
@@ -235,10 +217,6 @@ function failedOutcome(fields: ErrorFields, message: string): ToolOutcome {
     retryable: fields.retryable,
     ...(fields.details === undefined ? {} : { details: fields.details }),
   }
-}
-
-function failedFromBody(fields: ErrorFields, explanation: string): ToolOutcome {
-  return failedOutcome({ ...fields, code: fields.code ?? 'FORGE_GATEWAY_UNREACHABLE' }, fields.message ?? explanation)
 }
 
 function unknownOutcome(code: string | undefined, message: string): ToolOutcome {

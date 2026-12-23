@@ -1,12 +1,22 @@
+import { writeFile } from 'node:fs/promises'
+
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { defineTool, type ToolExecutionOutcome, type ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { ForgeError, type CodeCallRecord, type CodeRunResult, type ForgeOperations } from '@x-era/forge-core'
+import { ForgeError, newCodeFile, type ForgeOperations, type KernelRunResult, type ResultImage } from '@x-era/forge-core'
 
 import { saveImages } from './images.js'
 
-export const CODE_TOOL_DESCRIPTION = 'Run Python in a persistent session that belongs to this conversation: variables, imports and functions stay between calls; other conversations have their own. The session calls the tools that running Forge 2 skills expose through their Gateway, the same tools as forge_tool_call; start a skill with forge_runtime_start first. forge.skills() lists the running skills; s = forge.skill(name) returns a handle; print(s) lists its tools; help(s.<tool_id>) shows one tool\'s parameters. s.<tool_id>(**arguments) or s.call(tool_id, **arguments) invokes a tool, waits until it has finished and returns its outputs unchanged, so check any status field the tool documents. s.start(tool_id, **arguments) returns a Call at once: start several to run them at the same time, then call.wait(timeout=None) for the outputs, call.cancel() to stop one, call.done() to check; a Call stays usable in later forge_code calls. Start a session tool that never ends by itself with start() and cancel it when done. A tool that fails raises ToolError (code, message, retryable, details, invocation_id); OutcomeUnknown (the result could not be confirmed) and ToolStopped (the call stopped before it finished, whether the skill or the Gateway stopped it or it was cancelled, for example by call.cancel() or a stop) are subclasses. Catch them or let them end the code. When the user stops the call or the time limit is reached, the code receives KeyboardInterrupt and the running calls are cancelled. When the code fails or a tool call does not succeed, the result lists every tool call with its outcome, including errors the code caught. An image in tool outputs is an Image object: pass it to another tool, or call show(x) to see it. Only images passed to show(x) are returned, whether a tool produced them or the code did; a final expression echoes text only. The session has its own virtual environment: install a package with subprocess.run([sys.executable, "-m", "pip", "install", name]). Returns what the code wrote, the value of a final expression and any error; what background threads or processes wrote after an earlier call ended comes first, under its own heading. reset=true restarts this conversation\'s session, cancels its running calls and clears its variables. May move real hardware.'
+export const CODE_TOOL_DESCRIPTION = [
+  'Run Python in the persistent session of this conversation, in its working directory. Variables, imports and functions stay between calls. Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.',
+  'The session calls the tools that running Forge 2 skills expose through their Gateway, the same tools as forge_tool_call; start a skill with forge_runtime_start first. print(forge.skills()) lists the running skills; s = forge.skill(name) returns a handle; print(s) lists its tools; help(s.<tool_id>) shows one tool\'s parameters. s.<tool_id>(**arguments) or s.call(tool_id, **arguments) invokes a tool, waits until it has finished and returns its outputs unchanged, so check any status field the tool documents. s.start(tool_id, **arguments) returns a Call at once: start several to run them at the same time, then use call.wait(timeout=None) for the outputs (timeout in seconds; on TimeoutError the call keeps running), call.cancel() to stop one, call.done() to check; a Call stays usable in later forge_code calls. Start a session tool that never ends by itself with start() and cancel it when done.',
+  'A tool that fails raises ToolError (code, message, retryable, details, invocation_id). OutcomeUnknown (the result could not be confirmed) and ToolStopped (the call stopped before it finished) are subclasses. Catch them or let them end the code. When the user stops the code or the time limit is reached, the code and the calls that are running are stopped; variables are kept.',
+  'An image in tool outputs is an Image object: pass it to another tool, or call show(x, caption=None) to see it. x can also be a whole tool result, an image file path, a numpy array, a PIL image or a matplotlib figure. Only images passed to show() are returned.',
+  'All conversations share one virtual environment: install a package with subprocess.run([sys.executable, "-m", "pip", "install", name]). reset=true restarts the session, cancels its running calls and clears its variables.',
+].join('\n')
+
+const DEFAULT_TIMEOUT_MS = 300000
 
 /** What forge_code returns to DSH: text for the model, an optional failure code and saved images. */
 interface CodeToolResult {
@@ -16,63 +26,60 @@ interface CodeToolResult {
   readonly images?: readonly ImageAttachmentRef[]
 }
 
-/** The lines of one call record: its own line, then the error line of a call that did not succeed. */
-function callLines(call: CodeCallRecord, index: number): string[] {
-  let line = `${index}. ${call.skill} ${call.tool} ${call.status} ${call.elapsedMs} ms`
-  if (call.invocationId !== undefined) line += ` invocation ${call.invocationId}`
-  if (call.cancelRequested === true) line += ' cancel requested'
-  if (call.startedEarlier === true) line += ' started earlier'
-  line += ` args ${JSON.stringify(call.arguments)}`
-  const lines = [line]
-  if (call.status === 'failed' || call.status === 'stopped' || call.status === 'unknown') {
-    let error = '   error '
-    if (call.code !== undefined) error += `${call.code}: `
-    error += call.message ?? ''
-    if (call.retryable === true) error += ' [retryable]'
-    if (call.details !== undefined) error += ` details ${JSON.stringify(call.details)}`
-    lines.push(error)
+/** The text of a result: what the code printed, and one line for each thing the code could not print itself. */
+export function formatCodeResult(result: KernelRunResult, timeoutMs: number): string {
+  const lines: string[] = []
+  if (result.crashedEarlier !== undefined) {
+    lines.push(`Python session crashed earlier (${result.crashedEarlier}) and has been restarted. All variables are gone.`)
   }
-  return lines
+  if (result.outputFile !== undefined) {
+    lines.push('path' in result.outputFile
+      ? `Output too long. Full output saved to: ${result.outputFile.path}`
+      : `Output too long. The full output could not be saved: ${result.outputFile.error}`)
+    lines.push(`Last ${result.output.length} characters:`)
+  }
+
+  const ending: string[] = []
+  if (result.interrupted === 'timeout') ending.push(`Timeout after ${timeoutMs / 1000}s. Code stopped.`)
+  if (result.interrupted === 'aborted') ending.push('Code stopped by user.')
+  if (result.crashed !== undefined) ending.push(`Python session crashed (${result.crashed}). All variables are gone.`)
+  if (result.killed === true) ending.push('Python session killed. All variables are gone.')
+
+  const output = result.output.endsWith('\n') ? result.output.slice(0, -1) : result.output
+  if (output !== '') lines.push(output)
+  else if (ending.length === 0) lines.push('(no output)')
+  return [...lines, ...ending].join('\n')
 }
 
-/** Whether this run needs its call record: the code failed or was stopped, or a call did not succeed. */
-function needsCallRecord(result: CodeRunResult): boolean {
-  if (result.calls.length === 0) return false
-  return !result.ok
-    || result.interrupted !== undefined
-    || result.calls.some(call => call.status !== 'succeeded' || call.cancelRequested === true)
+/** Give DSH the last images, as many as it takes at once, and save the others to files. The notes tell the model what it does not see. */
+async function deliverImages(
+  ctx: Context,
+  images: readonly ResultImage[],
+): Promise<{ readonly images?: readonly ImageAttachmentRef[]; readonly notes: readonly string[] }> {
+  if (images.length === 0) return { notes: [] }
+  const limit = ctx.get('attachments')?.imageLimits.maxImagesPerMessage ?? images.length
+  const split = Math.max(0, images.length - limit)
+  const notes = split === 0 ? [] : [await saveToFiles(images.slice(0, split))]
+  // DSH keeps only what follows the last slash of a name.
+  const shown = images.slice(split).map(image => ({ ...image, name: image.name.replace(/[/\\]/g, '-') }))
+  const saved = await saveImages(ctx, shown)
+  return 'images' in saved
+    ? { images: saved.images, notes }
+    : { notes: [...notes, `Images not shown: ${saved.imageError}`] }
 }
 
-/** Text without its final newline. */
-function withoutFinalNewline(text: string): string {
-  return text.endsWith('\n') ? text.slice(0, -1) : text
-}
-
-/** The text of a forge_code result: earlier output, output, error, notes, the call record when it is needed, the images. */
-export function formatCodeResult(result: CodeRunResult, imageError?: string): string {
-  const parts: string[] = []
-  const output = withoutFinalNewline(result.output)
-  const late = withoutFinalNewline(result.lateOutput ?? '')
-  if (late.length > 0) {
-    parts.push('[written after the previous code ended]', late)
-    if (output.length > 0) parts.push('[written by this code]')
+async function saveToFiles(images: readonly ResultImage[]): Promise<string> {
+  const lines = ['Too many images. The others are saved to:']
+  try {
+    for (const { name, contentType, data } of images) {
+      const path = newCodeFile('image', contentType === 'image/jpeg' ? 'jpg' : contentType.slice('image/'.length))
+      await writeFile(path, data)
+      lines.push(`[${name}]: ${path}`)
+    }
+  } catch (error) {
+    return `Too many images. The others could not be saved: ${(error as Error).message}`
   }
-  if (output.length > 0) parts.push(output)
-  if (result.error !== undefined) parts.push(result.error)
-  if (result.interrupted === 'timeout') parts.push('[stopped: the time limit was reached]')
-  if (result.interrupted === 'aborted') parts.push('[stopped: the call was cancelled]')
-  if (result.ended) parts.push('[the Python session ended; its variables are gone]')
-  if (result.variablesLost) parts.push('[the Python session was restarted before this code; earlier variables are gone]')
-  if (needsCallRecord(result)) {
-    parts.push('[calls]')
-    for (const [index, call] of result.calls.entries()) parts.push(...callLines(call, index + 1))
-  }
-  if (imageError !== undefined) {
-    parts.push(`[images not shown: ${imageError}]`)
-  } else if (result.images.length > 0) {
-    parts.push(`[images] ${result.images.map((image, index) => `${index + 1}: ${image.name}`).join('; ')}`)
-  }
-  return parts.length === 0 ? '(no output)' : parts.join('\n')
+  return lines.join('\n')
 }
 
 /** Register forge_code; returns its disposer. */
@@ -92,7 +99,7 @@ export function registerCodeTool(ctx: Context, operations: ForgeOperations): () 
     parameters: {
       code: { type: 'string', required: true, description: 'Python source to run in the session' },
       reset: { type: 'boolean', description: 'Restart the session of this conversation first: running calls are cancelled and every variable is lost' },
-      timeout_ms: { type: 'integer', description: 'Time limit for this code in milliseconds (default 300000)' },
+      timeout_ms: { type: 'integer', description: `Time limit for this code in milliseconds (default ${DEFAULT_TIMEOUT_MS})` },
     },
     output,
     presentCall: (args: { code: string }) => ({ card: 'generic', kind: 'execute', title: 'forge_code', rawInput: args.code }),
@@ -101,28 +108,31 @@ export function registerCodeTool(ctx: Context, operations: ForgeOperations): () 
       exec: ToolRunContext,
     ): Promise<CodeToolResult> {
       const session = exec.agent?.id ?? 'default'
-      const key = `${session}:${exec.callId}`
+      const timeoutMs = args.timeout_ms ?? DEFAULT_TIMEOUT_MS
+      let value: CodeToolResult
       try {
+        const cwd = exec.agent === undefined
+          ? undefined
+          : await ctx.get('workingDirectory')?.ensure(exec.agent, exec.signal)
         const result = await operations.codeRun(session, args.code, {
           reset: args.reset === true,
-          ...(args.timeout_ms === undefined ? {} : { timeoutMs: args.timeout_ms }),
+          timeoutMs,
           signal: exec.signal,
+          ...(cwd === undefined ? {} : { cwd }),
         })
-        const saved = result.images.length === 0 ? undefined : await saveImages(ctx, result.images)
-        const value: CodeToolResult = {
+        const { images, notes } = await deliverImages(ctx, result.images)
+        value = {
           ok: result.ok,
-          text: formatCodeResult(result, saved !== undefined && 'imageError' in saved ? saved.imageError : undefined),
-          ...(saved !== undefined && 'images' in saved ? { images: saved.images } : {}),
+          text: [formatCodeResult(result, timeoutMs), ...notes].join('\n'),
+          ...(images === undefined ? {} : { images }),
         }
-        results.set(key, value)
-        return value
       } catch (error) {
-        const value: CodeToolResult = error instanceof ForgeError
+        value = error instanceof ForgeError
           ? { ok: false, code: error.code, text: error.message }
           : { ok: false, code: 'FORGE_INTERNAL', text: (error as Error).message }
-        results.set(key, value)
-        return value
       }
+      results.set(`${session}:${exec.callId}`, value)
+      return value
     },
     finalizeContent(exec: ToolRunContext, result: ToolExecutionOutcome): ContentBlock[] | undefined {
       const key = `${exec.agent?.id ?? 'default'}:${exec.callId}`

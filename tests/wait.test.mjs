@@ -7,9 +7,11 @@ import { test } from 'node:test'
 import { ForgeOperations, ForgeToolClient } from '../packages/core/lib/index.js'
 import { startGateway } from './support/gateway.mjs'
 
-async function dispatchAndWait(t, tool, options = {}, abortAfterMs) {
+async function dispatchAndWait(t, tool, options = {}, abortAfterMs, cancelGraceMs) {
   const gateway = await startGateway(t, { 'base.move': { semantics: 'action', ...tool } })
   const client = new ForgeToolClient(gateway.url)
+  assert.equal(client.cancelGraceMs, 5000)
+  if (cancelGraceMs !== undefined) client.cancelGraceMs = cancelGraceMs
   const invoked = await client.invoke('base.move', {})
   const controller = new AbortController()
   let timer
@@ -47,7 +49,7 @@ test('a gateway that cannot cancel the invocation is asked to stop it', async t 
 })
 
 test('a cancellation that is not confirmed ends the wait after the grace period', async t => {
-  const { waited, elapsedMs } = await dispatchAndWait(t, { hang: true, cancel: 'ignored' }, { cancelGraceMs: 200 }, 100)
+  const { waited, elapsedMs } = await dispatchAndWait(t, { hang: true, cancel: 'ignored' }, {}, 100, 200)
 
   assert.equal(waited.cancelRequested, true)
   assert.equal(waited.terminal, false)
@@ -55,7 +57,7 @@ test('a cancellation that is not confirmed ends the wait after the grace period'
 })
 
 test('a status read that fails after the cancellation still reports that a cancellation was requested', async t => {
-  const { waited } = await dispatchAndWait(t, { hang: true, statusAfterCancel: 500 }, { cancelGraceMs: 200 }, 100)
+  const { waited } = await dispatchAndWait(t, { hang: true, statusAfterCancel: 500 }, {}, 100, 200)
 
   assert.equal(waited.cancelRequested, true)
   assert.equal(waited.terminal, false)
@@ -82,42 +84,6 @@ test('a status read refused with HTTP 429 keeps the polling going, and a later a
   const { gateway, invocationId, waited } = await dispatchAndWait(t, { events: false, hang: true, statusFirst: 429 }, { pollIntervalMs: 50 }, 200)
   assert.equal(waited.phase, 'cancelled')
   assert.ok(gateway.seen.includes(`POST /invocations/${invocationId}/cancel`))
-})
-
-test('the reads after a terminal event end within the grace period once the signal is aborted', async t => {
-  const reading = Promise.withResolvers()
-  t.mock.method(globalThis, 'fetch', async (url, init) => {
-    const path = new URL(url).pathname
-    if (path.endsWith('/events')) {
-      return new Response('event: executor_completed\ndata: {"phase":"completed"}\n\n', { headers: { 'content-type': 'text/event-stream' } })
-    }
-    if (path.endsWith('/result')) {
-      reading.resolve()
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, 2000)
-        init.signal?.addEventListener('abort', () => {
-          clearTimeout(timer)
-          reject(init.signal.reason)
-        }, { once: true })
-      })
-      return Response.json({ ok: true, data: { status: 'available', result: { status: 'succeeded', outputs: {} } } })
-    }
-    return Response.json({ ok: true, data: { phase: 'completed' } })
-  })
-  const controller = new AbortController()
-  const waiting = new ForgeToolClient('http://gateway.invalid').waitInvocation('inv-1', {
-    signal: controller.signal,
-    timeoutMs: 5000,
-    cancelGraceMs: 100,
-    pollIntervalMs: 20,
-  })
-  await reading.promise
-  const abortedAt = Date.now()
-  controller.abort()
-  const waited = await waiting
-  assert.ok(Date.now() - abortedAt < 1000, `waited ${Date.now() - abortedAt} ms after the abort`)
-  assert.equal(waited.phase, 'completed')
-  assert.equal(waited.result, null)
 })
 
 test('polling still cancels when the signal is aborted', async t => {
@@ -147,7 +113,7 @@ test('invoke with a known spec skips GET /tools; with a signal it sends no timeo
 })
 
 test('reads that hang after the cancellation do not stretch the grace period', async t => {
-  const { waited, elapsedMs } = await dispatchAndWait(t, { hang: true, stallAfterCancel: true }, { cancelGraceMs: 200 }, 100)
+  const { waited, elapsedMs } = await dispatchAndWait(t, { hang: true, stallAfterCancel: true }, {}, 100, 200)
 
   assert.ok(elapsedMs < 1500, `expected the grace period to bound the wait, took ${elapsedMs}ms`)
   assert.equal(waited.cancelRequested, true)

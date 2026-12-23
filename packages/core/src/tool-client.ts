@@ -1,6 +1,6 @@
 import { ForgeError } from './errors.js'
 
-/** The error object a Gateway sent with a refusal. */
+/** What a Gateway said about a request it did not carry out. An action or session it refuses gets only a message. */
 export interface GatewayErrorBody {
   readonly code?: string
   readonly message?: string
@@ -8,7 +8,7 @@ export interface GatewayErrorBody {
   readonly details?: unknown
 }
 
-/** A Gateway request that failed. `httpStatus` is absent when no response arrived; `body` is the Gateway's own error object, when it sent one. */
+/** A Gateway request that failed. `httpStatus` is absent when no response arrived; `body` is what the Gateway said, when it said anything. */
 export class GatewayRequestError extends ForgeError {
   /** `request` is `"<METHOD> <path>"`, given when a response arrived; `invocationId` is the invocation the response named, if any. */
   constructor(
@@ -81,10 +81,8 @@ export interface WaitInvocationOptions {
   readonly onEvent?: (event: InvocationEvent) => void
   readonly maxReconnects?: number
   readonly reconnectDelayMs?: number
-  /** Aborting it asks the Gateway to cancel the invocation and waits for the stop to be confirmed. */
+  /** Aborting it asks the Gateway to cancel the invocation and waits up to 5 seconds for the stop to be confirmed. */
   readonly signal?: AbortSignal
-  /** The whole time allowed after the abort: cancel, stop, confirmation and the result read (default 5000). */
-  readonly cancelGraceMs?: number
   /** When set, poll the status at this interval whenever the event stream stops before a terminal phase, until a terminal phase, the timeout or the signal. */
   readonly pollIntervalMs?: number
 }
@@ -116,6 +114,8 @@ export interface WaitInvocationResult {
 export class ForgeToolClient {
   readonly gatewayUrl: string
   private readonly timeoutMs: number
+  /** The whole time allowed for a cancellation: cancel, stop, confirmation and the result read. */
+  private readonly cancelGraceMs = 5000
 
   constructor(gatewayUrl: string, timeoutMs = 15000) {
     this.gatewayUrl = gatewayUrl.replace(/\/+$/, '')
@@ -193,7 +193,7 @@ export class ForgeToolClient {
    * - Recovers cleanly from `410 Gone` (stale `Last-Event-ID`) via snapshot check.
    * - Degrades to a single read-only snapshot on legacy gateways without `/events`.
    * - Never retries or re-invokes the underlying physical action on timeout.
-   * - With `signal`, asks the Gateway to cancel the invocation and confirms its stop within `cancelGraceMs`.
+   * - With `signal`, asks the Gateway to cancel the invocation once it aborts, and confirms the stop.
    * - With `pollIntervalMs`, polls the invocation status when the event stream stops before a terminal phase.
    */
   async waitInvocation(invocationId: string, options: WaitInvocationOptions = {}): Promise<WaitInvocationResult> {
@@ -286,7 +286,7 @@ export class ForgeToolClient {
         // Either invocation does not exist (confirmed by invocation() below) or legacy gateway lacks /events.
         await response.body?.cancel().catch(() => undefined)
         if (pollIntervalMs !== undefined) break
-        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId }, options)
+        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
       }
 
       if (!response.ok) {
@@ -305,7 +305,7 @@ export class ForgeToolClient {
       if (!contentType.toLowerCase().includes('text/event-stream') || response.body === null) {
         await response.body?.cancel().catch(() => undefined)
         if (pollIntervalMs !== undefined) break
-        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId }, options)
+        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
       }
 
       sawSse = true
@@ -416,56 +416,35 @@ export class ForgeToolClient {
     }
 
     if (aborted() && !terminalSeen) {
-      return this.cancelledWait(invocationId, options, { sawSse, eventsCount, lastEventId })
+      return this.cancelledWait(invocationId, { sawSse, eventsCount, lastEventId })
     }
 
     if (!terminalSeen && Date.now() >= deadline) {
       timedOut = true
     }
 
-    return this.finalizeWait(invocationId, { sawSse, timedOut, eventsCount, lastEventId }, options)
+    return this.finalizeWait(invocationId, { sawSse, timedOut, eventsCount, lastEventId })
   }
 
-  /** Read the status and the result once. With `options.signal`, both reads end at most `cancelGraceMs` after it aborts. */
   private async finalizeWait(
     invocationId: string,
     meta: { sawSse: boolean; timedOut: boolean; eventsCount: number; lastEventId?: string },
-    options: WaitInvocationOptions = {},
   ): Promise<WaitInvocationResult> {
-    const signal = options.signal
-    if (signal === undefined) {
-      const status = await this.invocation(invocationId)
-      let result: unknown = null
-      try {
-        result = await this.result(invocationId)
-      } catch {
-        result = null
-      }
-      return this.waitResult(invocationId, status, result, meta)
-    }
-    const statusPath = `/invocations/${encodeURIComponent(invocationId)}`
-    const grace = graceAfter(signal, options.cancelGraceMs ?? 5000)
-    const readSignal = (): AbortSignal => AbortSignal.any([AbortSignal.timeout(this.timeoutMs), grace.signal])
+    const status = await this.invocation(invocationId)
+    let result: unknown = null
     try {
-      const status = (await this.request('GET', statusPath, undefined, { signal: readSignal() })).data
-      let result: unknown = null
-      try {
-        result = (await this.request('GET', `${statusPath}/result`, undefined, { signal: readSignal() })).data
-      } catch {
-        result = null
-      }
-      return this.waitResult(invocationId, status, result, meta)
-    } finally {
-      grace.dispose()
+      result = await this.result(invocationId)
+    } catch {
+      result = null
     }
+    return this.waitResult(invocationId, status, result, meta)
   }
 
   private async cancelledWait(
     invocationId: string,
-    options: WaitInvocationOptions,
     meta: { sawSse: boolean; eventsCount: number; lastEventId?: string },
   ): Promise<WaitInvocationResult> {
-    const graceDeadline = Date.now() + Math.max(0, options.cancelGraceMs ?? 5000)
+    const graceDeadline = Date.now() + this.cancelGraceMs
     const statusPath = `/invocations/${encodeURIComponent(invocationId)}`
     const resultPath = `${statusPath}/result`
     const remaining = (): number => Math.max(0, graceDeadline - Date.now())
@@ -677,8 +656,8 @@ function parseSseFrame(frame: string): InvocationEvent | null {
 
 function gatewayErrorBody(payload: unknown): GatewayErrorBody | undefined {
   if (typeof payload !== 'object' || payload === null) return undefined
-  const error = (payload as Record<string, unknown>)['error']
-  if (typeof error !== 'object' || error === null) return undefined
+  const { error, msg } = payload as Record<string, unknown>
+  if (typeof error !== 'object' || error === null) return typeof msg === 'string' ? { message: msg } : undefined
   const record = error as Record<string, unknown>
   const body: { code?: string; message?: string; retryable?: boolean; details?: unknown } = {}
   if (typeof record['code'] === 'string') body.code = record['code']
@@ -747,24 +726,6 @@ function extractOutputsAndError(status: unknown, result: unknown): { outputs: un
 function isAbortOrTimeout(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   return error.name === 'TimeoutError' || error.name === 'AbortError'
-}
-
-/** A signal that aborts `graceMs` after `signal` does; `dispose` removes its listener and timer. */
-function graceAfter(signal: AbortSignal, graceMs: number): { readonly signal: AbortSignal; readonly dispose: () => void } {
-  const controller = new AbortController()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const arm = (): void => {
-    timer = setTimeout(() => controller.abort(), Math.max(0, graceMs))
-  }
-  if (signal.aborted) arm()
-  else signal.addEventListener('abort', arm, { once: true })
-  return {
-    signal: controller.signal,
-    dispose: () => {
-      signal.removeEventListener('abort', arm)
-      if (timer !== undefined) clearTimeout(timer)
-    },
-  }
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

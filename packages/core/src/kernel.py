@@ -2,6 +2,7 @@
 
 import ast
 import base64
+import contextlib
 import ctypes
 import io
 import json
@@ -11,13 +12,16 @@ import platform
 import pydoc
 import re
 import signal
-import subprocess
 import sys
 import threading
 import traceback
 import types
 
-STATE = {'running': False, 'sending': False, 'pending': False, 'stopped': False}
+# running: a signal may interrupt the code. held: the main thread takes a lock or writes a message,
+# so an interrupt waits in pending: raised there, it would leave the lock taken or the line cut.
+STATE = {'running': False, 'held': False, 'pending': False}
+# The threads in which a stop of the current run has raised KeyboardInterrupt.
+STOPPED = set()
 SEND_LOCK = threading.Lock()
 CALL_LOCK = threading.Lock()
 _CALL_SEQ = 0
@@ -28,143 +32,178 @@ _CELL = 0
 _CELL_FILE = re.compile(r'^<cell (\d+)>$')
 
 
-def _on_sigint(signum, frame):
-    STATE['stopped'] = True
+def _on_signal(number, frame):
+    """The host stops code with SIGUSR1. SIGINT is an ordinary Ctrl+C, which code may catch and go on."""
+    if number == signal.SIGUSR1:
+        STOPPED.add(threading.get_ident())
     if not STATE['running']:
         return
-    if STATE['sending']:
-        STATE['pending'] = True
-        return
-    raise KeyboardInterrupt
+    STATE['pending'] = STATE['held']
+    if not STATE['held']:
+        raise KeyboardInterrupt
+
+
+def _hold_interrupts():
+    if threading.current_thread() is threading.main_thread():
+        STATE['held'] = True
+
+
+def _release_interrupts():
+    """End _hold_interrupts() and raise the interrupt that has arrived since."""
+    if threading.current_thread() is threading.main_thread():
+        STATE['held'] = False
+        if STATE['pending']:
+            STATE['pending'] = False
+            raise KeyboardInterrupt
 
 
 def _send(message):
     line = json.dumps(message, allow_nan=False) + '\n'
-    main = threading.current_thread() is threading.main_thread()
-    with SEND_LOCK:
-        if main:
-            STATE['sending'] = True
-        try:
+    _hold_interrupts()
+    try:
+        with SEND_LOCK:
             TX.write(line)
             TX.flush()
-        finally:
-            if main:
-                STATE['sending'] = False
-    if main and STATE['pending']:
-        STATE['pending'] = False
-        raise KeyboardInterrupt
+    finally:
+        _release_interrupts()
 
 
-def _flush_streams():
-    for stream in (sys.stdout, sys.stderr, _STDOUT, _STDERR):
-        if stream is None:
-            continue
-        flush = getattr(stream, 'flush', None)
-        if flush is not None:
-            flush()
+def _write_marker(message, place):
+    with contextlib.suppress(OSError):
+        os.write(1, f"\x1e{message['marker']} {place} {message['id']}\n".encode())
 
 
-def _flush_c():
-    try:
+def _flush():
+    """Write out what Python and C libraries still buffer, so that it belongs to this run."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+    with contextlib.suppress(Exception):
         ctypes.CDLL(None).fflush(None)
-    except Exception:
-        pass
 
 
-def _write_marker(marker, kind, cell_id):
-    os.write(1, b'\x1e' + marker.encode('utf-8') + b' ' + kind + b' ' + str(cell_id).encode('utf-8') + b'\n')
+def _place(filename, line):
+    """Where a line of the code is: `line 7`, or `cell 2 line 7` in code of an earlier run. None for other files."""
+    match = _CELL_FILE.match(filename)
+    if match is None:
+        return None
+    return f'line {line}' if int(match[1]) == _CELL else f'cell {match[1]} line {line}'
 
 
-def _format_error(exc, cell_number):
-    if isinstance(exc, SyntaxError):
-        return ''.join(traceback.format_exception_only(type(exc), exc)).rstrip('\n')
-    lines = [f'Traceback (cell {cell_number}):']
-    frames = []
-    tb = exc.__traceback__
-    extracted = traceback.extract_tb(tb) if tb is not None else []
-    for frame in extracted:
-        match = _CELL_FILE.match(frame.filename)
-        if match is not None:
-            frames.append((int(match.group(1)), frame.lineno))
-    for number, lineno in frames[-6:]:
-        source = linecache.getline(f'<cell {number}>', lineno).strip()
-        if number == cell_number:
-            lines.append(f'  line {lineno}: {source}')
-        else:
-            lines.append(f'  cell {number} line {lineno}: {source}')
-    name = type(exc).__name__
-    message = str(exc)
-    lines.append(f'{name}: {message}' if message else name)
+def _describe_error(error):
+    """One exception: the lines of the code it passed through, then its type and message."""
+    lines = []
+    for frame, number in traceback.walk_tb(error.__traceback__):
+        filename = frame.f_code.co_filename
+        place = _place(filename, number)
+        if place is not None:
+            lines.append(f'  {place}: {linecache.getline(filename, number).strip()}')
+    if lines:
+        lines = [f'Traceback (cell {_CELL}):', *lines[-6:]]
+    lines.append(''.join(traceback.format_exception_only(type(error), error)).rstrip('\n'))
+    if isinstance(error, ToolError) and error.details is not None:
+        try:
+            details = json.dumps(error.details, ensure_ascii=False, default=repr)
+        except (TypeError, ValueError):
+            details = repr(error.details)
+        lines.append(f'details: {details}')
     return '\n'.join(lines)
 
 
-def _execute_source(source, cell_number):
-    filename = f'<cell {cell_number}>'
+def _format_error(error):
+    """An uncaught exception and the ones that led to it, in the order and words of the Python interpreter."""
+    text = _describe_error(error)
+    seen = {id(error)}
+    while True:
+        if error.__cause__ is not None:
+            error = error.__cause__
+            link = 'The above exception was the direct cause of the following exception:'
+        elif error.__context__ is not None and not error.__suppress_context__:
+            error = error.__context__
+            link = 'During handling of the above exception, another exception occurred:'
+        else:
+            return text
+        if id(error) in seen:
+            return text
+        seen.add(id(error))
+        text = f'{_describe_error(error)}\n\n{link}\n\n{text}'
+
+
+def _thread_error(args):
+    """Print an uncaught error of a thread as usual, except one that a stop causes."""
+    if not STOPPED:
+        threading.__excepthook__(args)
+
+
+def _check_stop():
+    """Raise the stop again when the code has caught it.
+
+    During a cleanup it is still on its way out: as KeyboardInterrupt, or as GeneratorExit in a generator
+    that is being closed. Neither is an Exception.
+    """
+    if threading.get_ident() not in STOPPED:
+        return
+    error = sys.exc_info()[1]
+    while error is not None:
+        if not isinstance(error, Exception):
+            return
+        error = error.__context__
+    raise KeyboardInterrupt
+
+
+class _StopChecks(ast.NodeTransformer):
+    """Puts a check behind every try and with statement: code that catches a stop does not run on."""
+
+    def visit_Try(self, node):
+        self.generic_visit(node)
+        check = ast.Expr(ast.Call(ast.Name('__forge_check_stop__', ast.Load()), [], []))
+        checked = ast.Try(body=[node], handlers=[], orelse=[], finalbody=[check])
+        return ast.fix_missing_locations(ast.copy_location(checked, node))
+
+    visit_TryStar = visit_With = visit_Try
+
+
+def _execute(source):
+    filename = f'<cell {_CELL}>'
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-    tree = ast.parse(source, filename, 'exec')
-    body = tree.body
-    last = None
-    if body and isinstance(body[-1], ast.Expr):
-        last = body[-1]
-        body = body[:-1]
-    if body:
-        exec(compile(ast.Module(body=body, type_ignores=[]), filename, 'exec'), NAMESPACE)
-    if last is not None:
-        value = eval(compile(ast.Expression(last.value), filename, 'eval'), NAMESPACE)
-        if value is not None:
-            print(repr(value))
+    tree = _StopChecks().visit(ast.parse(source, filename))
+    exec(compile(tree, filename, 'exec', dont_inherit=True), NAMESPACE)
+
+
+def _end_calls():
+    """Wait for the call another thread still makes; a stop ends that call. Afterwards no signal interrupts."""
+    _hold_interrupts()
+    with CALL_LOCK:
+        STATE['running'] = False
+    STATE['held'] = STATE['pending'] = False
 
 
 def _run_cell(message):
     global _CELL
-    cell_id = message.get('id')
-    source = message.get('code', '')
-    marker = message.get('marker', '')
     _CELL += 1
-    cell_number = _CELL
-    STATE['stopped'] = False
-    signal.signal(signal.SIGINT, _on_sigint)
+    STOPPED.clear()
+    signal.signal(signal.SIGINT, _on_signal)
+    signal.signal(signal.SIGUSR1, _on_signal)
     sys.stdout = _STDOUT
     sys.stderr = _STDERR
+    _write_marker(message, 'begin')
     error = None
     try:
         try:
             STATE['running'] = True
-            _send({'op': 'started', 'id': cell_id})
-            _flush_streams()
-            _write_marker(marker, b'begin', cell_id)
-            try:
-                _execute_source(source, cell_number)
-            finally:
-                with CALL_LOCK:
-                    STATE['running'] = False
+            _send({'op': 'started', 'id': message['id']})
+            _execute(message['code'])
         except BaseException as exc:
-            STATE['running'] = False
-            if error is None:
-                error = _format_error(exc, cell_number)
-        try:
-            _flush_streams()
-            _flush_c()
-        except BaseException as exc:
-            if error is None:
-                error = _format_error(exc, cell_number)
-        try:
-            _write_marker(marker, b'end', cell_id)
-        except BaseException as exc:
-            if error is None:
-                error = _format_error(exc, cell_number)
-    except BaseException as exc:
-        STATE['running'] = False
-        if error is None:
-            try:
-                error = _format_error(exc, cell_number)
-            except BaseException:
-                pass
-    finally:
-        try:
-            _send({'op': 'done', 'id': cell_id, 'error': error})
-        except BaseException:
-            pass
+            # What the code raises after a stop, the KeyboardInterrupt included, is not reported.
+            if not STOPPED:
+                error = exc
+        _end_calls()
+    except KeyboardInterrupt:
+        _end_calls()
+    text = None if error is None else _format_error(error)
+    _flush()
+    _write_marker(message, 'end')
+    _send({'op': 'done', 'id': message['id'], 'error': text})
 
 
 IMAGE_CONTENT_TYPES = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
@@ -236,30 +275,28 @@ def _image_content_type(data):
     raise ValueError('not a PNG, JPEG, WebP or GIF image')
 
 
-def _send_image(image, caption=None):
+def _send_image(image, caption):
     if image.content_type not in IMAGE_CONTENT_TYPES:
         raise ValueError(f'unsupported image content type: {image.content_type}')
     _send({
         'op': 'image',
-        'name': caption if caption is not None else image.name,
+        'name': image.name if caption is None else str(caption),
         'content_type': image.content_type,
         'data': base64.b64encode(image.data).decode('ascii'),
     })
     image.shown = True
 
 
-def _show_images(value, caption=None):
+def _send_images(value, caption):
+    """Send every image in a value, in order, and return how many there were."""
     if isinstance(value, Image):
         _send_image(value, caption)
-        _show_images(value.meta, caption)
-        return
+        return 1 + _send_images(value.meta, caption)
     if isinstance(value, dict):
-        for item in value.values():
-            _show_images(item, caption)
-        return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _show_images(item, caption)
+        value = value.values()
+    elif not isinstance(value, (list, tuple)):
+        return 0
+    return sum(_send_images(item, caption) for item in value)
 
 
 def _show_bytes(data, name, caption):
@@ -285,13 +322,10 @@ def _float_to_uint8(array, numpy):
     return pixel_values.astype(numpy.uint8)
 
 
-def show(x, caption=None):
-    """Hand over an image or every image in a value to the model."""
-    if isinstance(x, Image):
-        _show_images(x, caption)
-        return
-    if isinstance(x, (dict, list, tuple)):
-        _show_images(x, caption)
+def _show(x, caption):
+    if isinstance(x, (Image, dict, list, tuple)):
+        if _send_images(x, caption) == 0:
+            raise ValueError('no image in this value')
         return
     if isinstance(x, (str, os.PathLike)):
         path = os.fsdecode(os.fspath(x))
@@ -302,37 +336,56 @@ def show(x, caption=None):
     if isinstance(x, (bytes, bytearray, memoryview)):
         _show_bytes(bytes(x), 'image', caption)
         return
+    buffer = io.BytesIO()
     if callable(getattr(x, 'savefig', None)):
-        buffer = io.BytesIO()
         x.savefig(buffer, format='png')
-        _show_bytes(buffer.getvalue(), 'image', caption)
-        return
-    if callable(getattr(x, 'save', None)) and hasattr(x, 'size'):
-        buffer = io.BytesIO()
+    elif callable(getattr(x, 'save', None)) and hasattr(x, 'size'):
         x.save(buffer, format='PNG')
-        _show_bytes(buffer.getvalue(), 'image', caption)
-        return
-    if hasattr(x, '__array_interface__'):
+    elif hasattr(x, '__array_interface__'):
         try:
             import numpy
             from PIL import Image as PILImage
         except ImportError:
-            raise TypeError('show() needs numpy and Pillow to encode an array: install numpy pillow')
+            raise TypeError('an array needs numpy and Pillow, install them with pip')
         array = numpy.asarray(x)
         if array.dtype.kind == 'b':
             array = numpy.where(array, 255, 0).astype(numpy.uint8)
         elif array.dtype.kind == 'f':
             array = _float_to_uint8(array, numpy)
-        picture = PILImage.fromarray(array)
-        buffer = io.BytesIO()
-        picture.save(buffer, format='PNG')
-        _show_bytes(buffer.getvalue(), 'image', caption)
-        return
-    raise TypeError('show() takes an Image, a tool result, an image file, image bytes, an array, a PIL image or a matplotlib figure')
+        PILImage.fromarray(array).save(buffer, format='PNG')
+    else:
+        raise TypeError(
+            f'{type(x).__name__} is not an image: pass an Image, a tool result, an image file, '
+            'image bytes, an array, a PIL image or a matplotlib figure'
+        )
+    _show_bytes(buffer.getvalue(), 'image', caption)
+
+
+def _show_label(caption):
+    """What names a failed show(): its caption, else the line of the code that called it."""
+    if caption is not None:
+        return f' [{caption}]'
+    frame = sys._getframe(2)
+    while frame is not None:
+        place = _place(frame.f_code.co_filename, frame.f_lineno)
+        if place is not None:
+            return f' [{place}]'
+        frame = frame.f_back
+    return ''
+
+
+def show(x, caption=None):
+    """Hand over an image or every image in a value to the model. A failure prints one line and the code goes on."""
+    try:
+        _show(x, caption)
+    except Exception as error:
+        _STDOUT.write(f'show() failed{_show_label(caption)}: {str(error) or type(error).__name__}\n')
 
 
 class ToolError(Exception):
     """A tool call that failed or was refused."""
+
+    _status = 'failed'
 
     def __init__(self, message='', code=None, retryable=False, details=None, skill=None, tool=None, invocation_id=None):
         super().__init__(message)
@@ -359,12 +412,16 @@ class ToolError(Exception):
 class OutcomeUnknown(ToolError):
     """A tool call whose outcome could not be confirmed."""
 
+    _status = 'unknown'
+
     def __init__(self, message='', code=None, retryable=False, details=None, skill=None, tool=None, invocation_id=None):
         super().__init__(message, code=code, retryable=False, details=details, skill=skill, tool=tool, invocation_id=invocation_id)
 
 
 class ToolStopped(ToolError):
     """A tool call that stopped before it finished: stopped by the skill or the Gateway, or cancelled."""
+
+    _status = 'stopped'
 
 
 def _error_from_reply(error):
@@ -392,16 +449,24 @@ def _error_from_reply(error):
 
 
 def _rpc(method, params):
+    """Send a request to the host and wait for the answer. The calls of several threads go one at a time."""
     global _CALL_SEQ
-    if not STATE['running']:
-        raise RuntimeError('tools can only be called while code is running')
-    with CALL_LOCK:
+    main = threading.main_thread().ident
+    current = threading.get_ident()
+    _hold_interrupts()
+    CALL_LOCK.acquire()
+    try:
+        _release_interrupts()
         if not STATE['running']:
             raise RuntimeError('tools can only be called while code is running')
+        if STOPPED and current != main:
+            # Only the cleanup of the main thread may still call tools: a thread pool would go on with its next task.
+            STOPPED.add(current)
+            raise KeyboardInterrupt
         _CALL_SEQ += 1
         call_id = _CALL_SEQ
         message = {'op': 'call', 'id': call_id, 'method': method, 'params': params}
-        if STATE['stopped']:
+        if STOPPED:
             message['after_stop'] = True
         _send(message)
         while True:
@@ -410,24 +475,24 @@ def _rpc(method, params):
                 raise RuntimeError('the host closed the connection')
             try:
                 reply = json.loads(line)
-            except Exception:
+            except ValueError:
                 continue
-            if isinstance(reply, dict) and reply.get('op') == 'reply' and reply.get('id') == call_id:
+            if reply.get('op') == 'reply' and reply.get('id') == call_id:
                 break
-        if reply.get('ok'):
+        if reply['ok']:
             value = reply.get('value')
             if method == 'tool':
-                value = _images_from_value(value, f'{params.get("skill", "")} {params.get("tool", "")}')
+                value = _images_from_value(value, f'{params["skill"]} {params["tool"]}')
             return value
-        error = reply.get('error')
-        if not isinstance(error, dict):
-            error = {'message': 'the tool request failed'}
-        if error.get('kind') == 'interrupted':
-            STATE['stopped'] = True
-            if threading.current_thread() is not threading.main_thread():
-                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+        error = reply['error']
+        if error['kind'] == 'interrupted':
+            if current != main and main not in STOPPED:
+                signal.pthread_kill(main, signal.SIGUSR1)
+            STOPPED.add(current)
             raise KeyboardInterrupt
         raise _error_from_reply(error)
+    finally:
+        CALL_LOCK.release()
 
 
 def _encode_value(value):
@@ -603,53 +668,47 @@ class Call:
         self.tool = tool
         self.invocation_id = invocation_id
         self._call = call
-        self._has_result = False
+        self._status = 'running'
         self._result = None
         self._error = None
 
     def wait(self, timeout=None):
-        if self._has_result:
-            if self._error is not None:
-                raise self._error
-            return self._result
-        params = {'call': self._call}
-        if timeout is not None:
-            params['timeout_ms'] = int(timeout * 1000)
-        try:
-            reply = _rpc('wait', params)
-        except ToolError as error:
-            self._error = error
-            self._has_result = True
+        if self._status == 'running':
+            params = {'call': self._call}
+            if timeout is not None:
+                params['timeout_ms'] = int(timeout * 1000)
+            try:
+                reply = _rpc('wait', params)
+            except ToolError as error:
+                self._error = error
+                self._status = error._status
+            else:
+                if not reply['finished']:
+                    raise TimeoutError(f'{self.skill} {self.tool} has not finished after {timeout} s')
+                self._result = _images_from_value(reply['outputs'], f'{self.skill} {self.tool}')
+                self._status = 'succeeded'
             _rpc('release', {'call': self._call})
-            raise
-        if not reply.get('finished'):
-            raise TimeoutError(f'{self.skill} {self.tool} has not finished after {timeout} s')
-        self._result = _images_from_value(reply.get('outputs'), f'{self.skill} {self.tool}')
-        self._has_result = True
-        _rpc('release', {'call': self._call})
+        if self._error is not None:
+            raise self._error.with_traceback(None)
         return self._result
 
     def cancel(self):
+        if self._status != 'running':
+            return self._status
         return _rpc('cancel', {'call': self._call})['status']
 
     def done(self):
-        if self._has_result:
-            return True
-        return bool(_rpc('poll', {'call': self._call})['done'])
+        return self._status != 'running' or _rpc('poll', {'call': self._call})['done']
 
     def __repr__(self):
-        state = 'running'
-        if self._has_result:
-            state = 'failed' if self._error is not None else 'succeeded'
         invocation = f', invocation {self.invocation_id}' if self.invocation_id is not None else ''
-        return f'Call({self.skill} {self.tool}{invocation}, {state})'
+        return f'Call({self.skill} {self.tool}{invocation}, {self._status})'
 
 
 class _Skill:
-    def __init__(self, skill, specs, started_at):
+    def __init__(self, skill, specs):
         self._skill = skill
         self._specs = specs
-        self._started_at = started_at
         self._by_id = {spec.get('tool_id'): spec for spec in specs}
 
     def __repr__(self):
@@ -660,22 +719,20 @@ class _Skill:
             raise AttributeError(name)
         return _ToolPath(self, name)
 
-    def call(self, tool_id, *args, **kwargs):
+    def call(self, tool_id, /, *args, **kwargs):
         arguments = _merge_arguments('call', args, kwargs)
         return _rpc('tool', {
             'skill': self._skill,
             'tool': tool_id,
             'arguments': _encode_value(arguments),
-            'started_at': self._started_at,
         })
 
-    def start(self, tool_id, *args, **kwargs):
+    def start(self, tool_id, /, *args, **kwargs):
         arguments = _merge_arguments('start', args, kwargs)
         reply = _rpc('start', {
             'skill': self._skill,
             'tool': tool_id,
             'arguments': _encode_value(arguments),
-            'started_at': self._started_at,
         })
         return Call(self._skill, tool_id, reply['call'], reply.get('invocation_id'))
 
@@ -710,13 +767,7 @@ class _Forge:
         return _rpc('skills', {})
 
     def skill(self, name):
-        listing = _rpc('tools', {'skill': name})
-        if not isinstance(listing, dict):
-            listing = {}
-        specs = listing.get('tools')
-        if not isinstance(specs, list):
-            specs = []
-        return _Skill(name, [spec for spec in specs if isinstance(spec, dict)], listing.get('started_at'))
+        return _Skill(name, _rpc('tools', {'skill': name}))
 
 
 _FORGE = _Forge()
@@ -767,9 +818,9 @@ def _main():
     for line in RX:
         try:
             message = json.loads(line)
-        except Exception:
+        except ValueError:
             continue
-        if isinstance(message, dict) and message.get('op') == 'exec':
+        if message.get('op') == 'exec':
             _run_cell(message)
 
 
@@ -792,16 +843,13 @@ NAMESPACE.update({
     'OutcomeUnknown': OutcomeUnknown,
     'ToolStopped': ToolStopped,
     'help': help,
+    '__forge_check_stop__': _check_stop,
 })
 
-signal.signal(signal.SIGINT, _on_sigint)
+signal.signal(signal.SIGINT, _on_signal)
+threading.excepthook = _thread_error
 
-r, w = os.pipe()
-subprocess.Popen(['cat'], stdin=r, stdout=1, close_fds=True)
-os.dup2(w, 1)
-os.dup2(w, 2)
-os.close(r)
-os.close(w)
+os.dup2(1, 2)
 sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')
 sys.stderr.reconfigure(encoding='utf-8', errors='backslashreplace')
 _STDOUT = sys.stdout

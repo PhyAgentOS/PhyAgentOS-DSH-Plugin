@@ -45,12 +45,10 @@ export async function startGateway(t, tools) {
     res.end(JSON.stringify(payload))
   }
 
+  // Like the real Gateway: a query that is refused gets an `error` object, an action or session only `msg`.
   const refuse = (res, config) => {
-    sendJson(res, config.http, {
-      ok: false,
-      message: 'refused',
-      error: config.error ?? DEFAULT_ERROR,
-    })
+    const error = config.error ?? DEFAULT_ERROR
+    sendJson(res, config.http, { ok: false, msg: error.message, ...(config.semantics === 'query' ? { error } : {}) })
   }
 
   const resultOf = (config, args) => {
@@ -169,7 +167,7 @@ export async function startGateway(t, tools) {
         const operation = target.slice(slash + 1)
         const config = tools[`${endpoint}.${operation}`]
         if (config === undefined) {
-          sendJson(res, 404, { ok: false, message: 'unknown tool' })
+          sendJson(res, 404, { ok: false, msg: 'ToolSpec not found' })
           return
         }
         if (config.http !== undefined) {
@@ -191,7 +189,7 @@ export async function startGateway(t, tools) {
       }
       const config = tools[target]
       if (config === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown tool' })
+        sendJson(res, 404, { ok: false, msg: 'ToolSpec not found' })
         return
       }
       if (config.http !== undefined) {
@@ -216,16 +214,16 @@ export async function startGateway(t, tools) {
     if (eventsMatch !== null && eventsMatch !== false) {
       const state = invocations.get(decodeURIComponent(eventsMatch[1]))
       if (state === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown invocation' })
+        sendJson(res, 404, { ok: false, msg: 'unknown invocation' })
         return
       }
       const { config } = state
       if (config.events === false) {
-        sendJson(res, 404, { ok: false, message: 'not found' })
+        sendJson(res, 404, { ok: false, msg: 'not found' })
         return
       }
       if (typeof config.events === 'number') {
-        sendJson(res, config.events, { ok: false, message: 'event stream failed' })
+        sendJson(res, config.events, { ok: false, msg: 'event stream failed' })
         return
       }
       res.writeHead(200, {
@@ -247,7 +245,7 @@ export async function startGateway(t, tools) {
     if (resultMatch !== null && resultMatch !== false) {
       const state = invocations.get(decodeURIComponent(resultMatch[1]))
       if (state === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown invocation' })
+        sendJson(res, 404, { ok: false, msg: 'unknown invocation' })
         return
       }
       const { config } = state
@@ -257,7 +255,7 @@ export async function startGateway(t, tools) {
           return
         }
         if (config.resultAfterCancel !== undefined) {
-          sendJson(res, config.resultAfterCancel, { ok: false, message: 'result unavailable' })
+          sendJson(res, config.resultAfterCancel, { ok: false, msg: 'result unavailable' })
           return
         }
       }
@@ -279,13 +277,13 @@ export async function startGateway(t, tools) {
     if (statusMatch !== null && statusMatch !== false) {
       const state = invocations.get(decodeURIComponent(statusMatch[1]))
       if (state === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown invocation' })
+        sendJson(res, 404, { ok: false, msg: 'unknown invocation' })
         return
       }
       const { config } = state
       if (config.statusFirst !== undefined && !state.statusFirstSent) {
         state.statusFirstSent = true
-        sendJson(res, config.statusFirst, { ok: false, message: 'status unavailable' })
+        sendJson(res, config.statusFirst, { ok: false, msg: 'status unavailable' })
         return
       }
       if (state.touchedByCancel) {
@@ -294,7 +292,7 @@ export async function startGateway(t, tools) {
           return
         }
         if (config.statusAfterCancel !== undefined) {
-          sendJson(res, config.statusAfterCancel, { ok: false, message: 'status unavailable' })
+          sendJson(res, config.statusAfterCancel, { ok: false, msg: 'status unavailable' })
           return
         }
       }
@@ -309,7 +307,7 @@ export async function startGateway(t, tools) {
     if (cancelMatch !== null && cancelMatch !== false) {
       const state = invocations.get(decodeURIComponent(cancelMatch[1]))
       if (state === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown invocation' })
+        sendJson(res, 404, { ok: false, msg: 'unknown invocation' })
         return
       }
       state.touchedByCancel = true
@@ -331,7 +329,7 @@ export async function startGateway(t, tools) {
     if (stopMatch !== null && stopMatch !== false) {
       const state = invocations.get(decodeURIComponent(stopMatch[1]))
       if (state === undefined) {
-        sendJson(res, 404, { ok: false, message: 'unknown invocation' })
+        sendJson(res, 404, { ok: false, msg: 'unknown invocation' })
         return
       }
       state.touchedByCancel = true
@@ -340,7 +338,7 @@ export async function startGateway(t, tools) {
       return
     }
 
-    sendJson(res, 404, { ok: false, message: 'not found' })
+    sendJson(res, 404, { ok: false, msg: 'not found' })
   }
 
   await new Promise((resolveListen, rejectListen) => {

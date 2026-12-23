@@ -24,7 +24,7 @@ export type {
   ForgeSkillEntry,
 } from './catalog.js'
 export { ForgeOperations } from './operations.js'
-export type { CodeCallRecord, CodeRunResult, ForgeOperationsOptions, SkillSummaryRow, ToolCallOptions } from './operations.js'
+export type { ForgeOperationsOptions, SkillSummaryRow, ToolCallOptions } from './operations.js'
 export { withLock } from './lock.js'
 export type { LockOptions } from './lock.js'
 export { exportPortableSkill } from './portable.js'
@@ -69,6 +69,7 @@ export {
 export type { ForgeGeneration } from './forge-version.js'
 export { ForgeError, ErrorCode } from './errors.js'
 export type { ErrorCodeValue } from './errors.js'
+export { newCodeFile } from './code-files.js'
 export { extractImages } from './images.js'
 export type { ResultImage } from './images.js'
 export { CodeKernel } from './kernel.js'

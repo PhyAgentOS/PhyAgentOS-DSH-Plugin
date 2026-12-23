@@ -195,11 +195,9 @@ test('OUTCOME_UNKNOWN in the status snapshot wins over a succeeded result read s
   )
 })
 
-test('a failed dispatch response that names an invocation is followed unless the gateway refused it before dispatch', () => {
+test('a failed dispatch response that names an invocation is followed', () => {
   const late = new GatewayRequestError('POST /x: HTTP 503 late', 503, undefined, 'POST /x', 'inv-9')
   assert.equal(receiptInvocationId(late), 'inv-9')
-  const busy = new GatewayRequestError('POST /x: HTTP 503 busy', 503, { code: 'FORGE_TOOL_GATEWAY_BUSY', message: 'busy' }, 'POST /x', 'inv-9')
-  assert.equal(receiptInvocationId(busy), undefined)
   assert.equal(receiptInvocationId(new GatewayRequestError('POST /x: HTTP 503', 503, undefined, 'POST /x')), undefined)
   assert.equal(receiptInvocationId(new Error('boom')), undefined)
 
@@ -258,6 +256,16 @@ test('a failed dispatch is unknown for an action unless the gateway refused it, 
     { kind: 'unknown', message: 'POST /x: HTTP 503' },
   )
 
+  const busy = { message: 'operation concurrency 1 is exhausted' }
+  assert.deepEqual(
+    dispatchErrorOutcome(new GatewayRequestError('POST /x: HTTP 503 busy', 503, busy, 'POST /x'), 'action'),
+    { kind: 'failed', message: 'operation concurrency 1 is exhausted', retryable: false },
+  )
+  assert.deepEqual(
+    dispatchErrorOutcome(new GatewayRequestError('POST /x: HTTP 500 busy', 500, busy, 'POST /x'), 'action'),
+    { kind: 'unknown', message: 'operation concurrency 1 is exhausted' },
+  )
+
   const unreachable = new GatewayRequestError('/x: fetch failed')
   assert.deepEqual(dispatchErrorOutcome(unreachable, 'session'), { kind: 'unknown', message: '/x: fetch failed' })
   assert.deepEqual(dispatchErrorOutcome(unreachable, undefined), { kind: 'unknown', message: '/x: fetch failed' })
@@ -298,13 +306,14 @@ test('a failed dispatch is unknown for an action unless the gateway refused it, 
   )
 })
 
-test('a refusal keeps the HTTP status and the gateway error object; an unreachable gateway has neither', async t => {
+test('a refusal keeps the HTTP status and what the gateway says; an unreachable gateway has neither', async t => {
   const server = createServer((request, response) => {
     request.resume()
     response.statusCode = 400
     response.setHeader('content-type', 'application/json')
-    response.end(JSON.stringify({
+    response.end(JSON.stringify(request.url === '/invocations/inv-2' ? { ok: false, msg: 'bad' } : {
       ok: false,
+      msg: 'bad',
       error: { code: 'INVALID_ARGUMENT', message: 'bad', retryable: false, details: { field: 'xyz' } },
     }))
   })
@@ -327,6 +336,12 @@ test('a refusal keeps the HTTP status and the gateway error object; an unreachab
       retryable: false,
       details: { field: 'xyz' },
     })
+    return true
+  })
+
+  await assert.rejects(client.invocation('inv-2'), error => {
+    assert.equal(error.httpStatus, 400)
+    assert.deepEqual(error.body, { message: 'bad' })
     return true
   })
 

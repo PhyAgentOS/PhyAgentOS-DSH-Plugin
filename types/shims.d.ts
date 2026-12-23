@@ -41,6 +41,10 @@ declare module '@deepseek-ai/cordis' {
     get<K extends string & keyof this>(name: K, strict?: boolean): undefined | this[K]
     get(name: string, strict?: boolean): any
     readonly attachments: import('@deepseek-ai/dsh-attachment').AttachmentStore
+    readonly workingDirectory: {
+      /** The directory the conversation of `agent` works in. */
+      ensure(agent: { id: string }, signal: AbortSignal): Promise<string>
+    }
     /** Present only in a profile launched by dsh. */
     readonly profileContext?: { readonly name?: string; readonly dir?: string }
     /** The DSH web server; absent in headless-style hosts. */
@@ -166,6 +170,7 @@ declare module '@deepseek-ai/dsh-attachment' {
   }
 
   export interface AttachmentStore {
+    readonly imageLimits: { readonly maxImagesPerMessage: number }
     /** Commit one ordered batch; rejects without saving anything when an image is refused. */
     saveImages(inputs: readonly SaveImageAttachment[]): Promise<readonly ImageAttachmentRef[]>
   }

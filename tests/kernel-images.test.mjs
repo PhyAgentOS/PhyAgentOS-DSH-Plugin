@@ -38,7 +38,7 @@ async function withCamera(t, outputs, replies = {}) {
   const sent = []
   const dispatch = async (method, params) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: TOOLS } }
+    if (method === 'tools') return { ok: true, value: TOOLS }
     if (method === 'tool') {
       sent.push(params.arguments)
       const reply = replies[params.tool]
@@ -156,35 +156,54 @@ show(Picture(), caption="crop")
   ])
 })
 
-test('show() refuses what is not an image and says what an array needs', async t => {
+test('a show() that fails prints one line, named by its caption or its line, and the code goes on', async t => {
+  const { kernel } = await withCamera(t, { count: 0 })
+  const result = await kernel.run(`arm = forge.skill("dual-arm")
+show(arm.camera.look(), caption="top view")
+show([])
+show("missing.png")
+show(b"not an image")
+show(Image("image/bmp", b"BM"), caption=3)
+show(123)
+def helper():
+  show({})
+helper()
+print("goes on")
+`)
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.images, [])
+  assert.equal(result.output, `show() failed [top view]: no image in this value
+show() failed [line 3]: no image in this value
+show() failed [line 4]: [Errno 2] No such file or directory: 'missing.png'
+show() failed [line 5]: not a PNG, JPEG, WebP or GIF image
+show() failed [3]: unsupported image content type: image/bmp
+show() failed [line 7]: int is not an image: pass an Image, a tool result, an image file, image bytes, an array, a PIL image or a matplotlib figure
+show() failed [line 9]: no image in this value
+goes on
+`)
+  const later = await kernel.run('helper()')
+  assert.equal(later.output, 'show() failed [cell 1 line 9]: no image in this value\n')
+})
+
+test('a failed show() is reported even while the code redirects its output', async t => {
+  const { kernel } = await withCamera(t, {})
+  const result = await kernel.run(`import contextlib, io
+with contextlib.redirect_stdout(io.StringIO()):
+  show("missing.png")
+`)
+  assert.equal(result.output, "show() failed [line 3]: [Errno 2] No such file or directory: 'missing.png'\n")
+})
+
+test('an array without the libraries that encode it says what to install', async t => {
   const { kernel } = await withCamera(t, {})
   const result = await kernel.run(`import sys
-
-def failure(fn):
-  try:
-    fn()
-  except Exception as exc:
-    return type(exc).__name__, str(exc)
-  return 'no error', ''
-
-name, message = failure(lambda: show(b"not an image"))
-print('bytes', name, message)
-name, message = failure(lambda: show(123))
-print('int', name, message)
-print('bmp', failure(lambda: show(Image("image/bmp", b"BM")))[0])
 sys.modules["PIL"] = None
 class Array:
   __array_interface__ = {}
-name, message = failure(lambda: show(Array()))
-print('array', name, message)
+show(Array())
 `)
   assert.equal(result.ok, true)
-  assert.equal(result.output, [
-    'bytes ValueError not a PNG, JPEG, WebP or GIF image',
-    'int TypeError show() takes an Image, a tool result, an image file, image bytes, an array, a PIL image or a matplotlib figure',
-    'bmp ValueError',
-    'array TypeError show() needs numpy and Pillow to encode an array: install numpy pillow',
-  ].join('\n') + '\n')
+  assert.equal(result.output, 'show() failed [line 5]: an array needs numpy and Pillow, install them with pip\n')
 })
 
 test(
@@ -207,14 +226,18 @@ show(np.array([[True, False], [False, True]]))
   },
 )
 
-test('a final expression that is an image echoes text only', async t => {
-  const { kernel } = await withCamera(t, { view: wire(PNG, 'image/png') })
-  const result = await kernel.run(`arm = forge.skill("dual-arm")
-arm.camera.look()["view"]
+test('images shown between two runs are dropped', async t => {
+  const { kernel } = await withCamera(t, {})
+  const first = await kernel.run(`import threading, time
+def late():
+  time.sleep(0.2)
+  show(Image("image/png", b"late"))
+threading.Thread(target=late).start()
 `)
-  assert.equal(result.ok, true)
-  assert.equal(result.output, 'Image(image/png, 8 bytes, not shown)\n')
-  assert.deepEqual(result.images, [])
+  assert.deepEqual(first.images, [])
+  await new Promise(resolve => setTimeout(resolve, 500))
+  const second = await kernel.run('show(Image("image/png", b"now"))')
+  assert.deepEqual(second.images.map(image => Buffer.from(image.data).toString()), ['now'])
 })
 
 test('an Image passed to a tool goes out in the agreed JSON shape, whether a tool or the code made it', async t => {
@@ -230,7 +253,7 @@ arm.motion.move_pose(mask=mask)
   assert.deepEqual(sent[2], { mask: wire(PNG, 'image/png') })
 })
 
-test('images in the details of a failure are Image objects too', async t => {
+test('images in the details of a failure are Image objects, summarized when the error is not caught', async t => {
   const { kernel } = await withCamera(t, {}, {
     'manipulation.pick': {
       ok: false,
@@ -251,9 +274,14 @@ try:
   arm.manipulation.pick()
 except ToolError as e:
   show(e.details["snapshot"])
+arm.manipulation.pick()
 `)
-  assert.equal(result.ok, true)
+  assert.equal(result.ok, false)
   assert.deepEqual(images(result), [['dual-arm manipulation.pick error.snapshot', 'image/jpeg', JPEG]])
+  assert.equal(result.output, `Traceback (cell 1):
+  line 6: arm.manipulation.pick()
+ToolError: GRASP_SLIPPED_OR_EMPTY: gripper closed on nothing [retryable] (dual-arm manipulation.pick)
+details: {"snapshot": "Image(image/jpeg, 8 bytes, not shown)"}`)
 })
 
 test('images shown before an error still come back', async t => {

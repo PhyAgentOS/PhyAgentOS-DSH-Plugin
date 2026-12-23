@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 import { ensureCodeVenv } from '../packages/core/lib/index.js'
 
-async function workspace() {
+async function workspace(t) {
   const root = await mkdtemp(join(tmpdir(), 'forge-code-venv-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
   const home = join(root, 'forge')
   return { root, home, venvDir: join(home, 'support', 'code-venv') }
 }
@@ -47,8 +48,8 @@ function created(calls) {
   return calls.filter(call => call.includes('venv'))
 }
 
-test('with uv the environment is Python 3.12 and has pip', async () => {
-  const { home, venvDir } = await workspace()
+test('with uv the environment is Python 3.12 and has pip', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec, calls } = runner()
 
   const python = await ensureCodeVenv({ home, exec })
@@ -57,8 +58,8 @@ test('with uv the environment is Python 3.12 and has pip', async () => {
   assert.deepEqual(calls.at(-1), ['uv', 'venv', '--python', '3.12', '--seed', venvDir])
 })
 
-test('without uv the first Python that answers creates it', async () => {
-  const { home, venvDir } = await workspace()
+test('without uv the first Python that answers creates it', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec, calls } = runner({ uv: false })
 
   const python = await ensureCodeVenv({ home, exec })
@@ -67,8 +68,8 @@ test('without uv the first Python that answers creates it', async () => {
   assert.deepEqual(calls.at(-1), ['python3.12', '-m', 'venv', venvDir])
 })
 
-test('when uv cannot create it, the venv module of a Python does', async () => {
-  const { home, venvDir } = await workspace()
+test('when uv cannot create it, the venv module of a Python does', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec, calls } = runner({ uvFails: true })
 
   const python = await ensureCodeVenv({ home, exec })
@@ -78,8 +79,8 @@ test('when uv cannot create it, the venv module of a Python does', async () => {
   assert.equal(existsSync(python), true)
 })
 
-test('an existing environment is used as it is', async () => {
-  const { home } = await workspace()
+test('an existing environment is used as it is', async t => {
+  const { home } = await workspace(t)
   const { exec, calls } = runner()
 
   const first = await ensureCodeVenv({ home, exec })
@@ -90,8 +91,8 @@ test('an existing environment is used as it is', async () => {
   assert.equal(calls.length, count)
 })
 
-test('a half-created environment without the ready mark is created again', async () => {
-  const { home, venvDir } = await workspace()
+test('a half-created environment without the ready mark is created again', async t => {
+  const { home, venvDir } = await workspace(t)
   await mkdir(join(venvDir, 'bin'), { recursive: true })
   await writeFile(join(venvDir, 'bin', 'python'), '#!/bin/sh\necho "Python 3.12.3"\n', { mode: 0o755 })
   const { exec, calls } = runner()
@@ -103,8 +104,8 @@ test('a half-created environment without the ready mark is created again', async
   assert.equal(existsSync(join(venvDir, '.forge-ready')), true)
 })
 
-test('sessions that start at the same time create it once', async () => {
-  const { home, venvDir } = await workspace()
+test('sessions that start at the same time create it once', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec, calls } = runner()
 
   const [first, second] = await Promise.all([
@@ -117,8 +118,8 @@ test('sessions that start at the same time create it once', async () => {
   assert.equal(created(calls).length, 1)
 })
 
-test('a failed creation leaves nothing behind and says why', async () => {
-  const { home, venvDir } = await workspace()
+test('a failed creation leaves nothing behind and says why', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec } = runner({ fail: true })
 
   await assert.rejects(ensureCodeVenv({ home, exec }), error => {
@@ -129,15 +130,15 @@ test('a failed creation leaves nothing behind and says why', async () => {
   assert.equal(existsSync(venvDir), false)
 })
 
-test('without uv and without Python there is nothing to create it with', async () => {
-  const { home } = await workspace()
+test('without uv and without Python there is nothing to create it with', async t => {
+  const { home } = await workspace(t)
   const { exec } = runner({ uv: false, python: false })
 
   await assert.rejects(ensureCodeVenv({ home, exec }), { code: 'FORGE_CODE_ENV_MISSING' })
 })
 
-test('a caller that arrives while the environment is being created shares its outcome', async () => {
-  const { home, venvDir } = await workspace()
+test('a caller that arrives while the environment is being created shares its outcome', async t => {
+  const { home, venvDir } = await workspace(t)
   const { exec, calls } = runner({ uv: false, fail: true })
 
   const first = ensureCodeVenv({ home, exec })
@@ -153,8 +154,8 @@ test('a caller that arrives while the environment is being created shares its ou
   assert.equal(created(calls).length, 1)
 })
 
-test('a Python older than 3.10 is not used', async () => {
-  const { home } = await workspace()
+test('a Python older than 3.10 is not used', async t => {
+  const { home } = await workspace(t)
   const { exec, calls } = runner({ uv: false, pythonVersion: 'Python 3.9.18' })
 
   await assert.rejects(ensureCodeVenv({ home, exec }), { code: 'FORGE_CODE_ENV_MISSING' })

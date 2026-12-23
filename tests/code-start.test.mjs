@@ -1,16 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 
-import { eventLog, setupCode } from './support/code.mjs'
+import { setupCode } from './support/code.mjs'
 
 const ok = outputs => ({ status: 'succeeded', outputs })
 const ARM = 'arm = forge.skill("forge2-minimal")\n'
-const record = result => result.calls.map(call => [
-  call.tool,
-  call.status,
-  call.cancelRequested ?? false,
-  call.startedEarlier ?? false,
-])
 
 test('two started actions run at the same time and wait() returns their outputs', async t => {
   const { operations } = await setupCode(t, {
@@ -26,10 +20,6 @@ b = right.wait()
 print(a, b, time.monotonic() - started < 0.7)`)
   assert.equal(result.ok, true)
   assert.equal(result.output, "{'arm': 'left'} {'arm': 'right'} True\n")
-  assert.deepEqual(record(result), [
-    ['left.move', 'succeeded', false, false],
-    ['right.move', 'succeeded', false, false],
-  ])
 })
 
 test('a refusal raises at start and a failure raises at wait', async t => {
@@ -43,18 +33,14 @@ test('a refusal raises at start and a failure raises at wait', async t => {
   const result = await operations.codeRun('s', `${ARM}try:
   arm.start("base.move")
 except ToolError as e:
-  print("start", e.code)
+  print("start", e.message)
 h = arm.start("gripper.pick")
 try:
   h.wait()
 except ToolError as e:
   print("wait", e.code, e.invocation_id)`)
   assert.equal(result.ok, true)
-  assert.equal(result.output, 'start REFUSED\nwait TARGET_NOT_FOUND inv-1\n')
-  assert.deepEqual(record(result), [
-    ['base.move', 'failed', false, false],
-    ['gripper.pick', 'failed', false, false],
-  ])
+  assert.equal(result.output, 'start refused by the gateway\nwait TARGET_NOT_FOUND inv-1\n')
 })
 
 test('cancel() stops an action, and a session through stop when the gateway cannot cancel it', async t => {
@@ -68,13 +54,13 @@ print(m.cancel(), p.cancel(), m.done())
 try:
   m.wait()
 except ToolStopped as e:
-  print(type(e).__name__, e.invocation_id, m.invocation_id)`)
+  print(type(e).__name__, e.invocation_id, m.invocation_id)
+print(m.cancel(), m.done(), m)`)
   assert.equal(result.ok, true)
-  assert.equal(result.output, 'stopped stopped True\nToolStopped inv-1 inv-1\n')
-  assert.deepEqual(record(result), [
-    ['base.move', 'stopped', true, false],
-    ['base.patrol', 'stopped', true, false],
-  ])
+  assert.equal(result.output, `stopped stopped True
+ToolStopped inv-1 inv-1
+stopped True Call(forge2-minimal base.move, invocation inv-1, stopped)
+`)
   assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
   assert.equal(gateway.seen.includes('POST /invocations/inv-2/stop'), true)
 })
@@ -91,24 +77,20 @@ except TimeoutError:
 print(h.wait(), h.done())`)
   assert.equal(result.ok, true)
   assert.equal(result.output, 'timeout False\n{} True\n')
-  assert.deepEqual(record(result), [['base.move', 'succeeded', false, false]])
 })
 
-test('a call handle stays usable in the next run, and the record follows the call', async t => {
+test('a call handle stays usable in the next runs', async t => {
   const { operations } = await setupCode(t, {
     'base.move': { semantics: 'action', durationMs: 400, result: ok({ arrived: true }) },
   })
   const first = await operations.codeRun('s', `${ARM}h = arm.start("base.move")`)
   assert.equal(first.ok, true)
-  assert.deepEqual(first.calls.map(call => [call.status, call.invocationId]), [['running', 'inv-1']])
   const second = await operations.codeRun('s', 'print(h.wait())')
   assert.equal(second.ok, true)
   assert.equal(second.output, "{'arrived': True}\n")
-  assert.deepEqual(record(second), [['base.move', 'succeeded', false, true]])
   const third = await operations.codeRun('s', 'print(h.wait(), h.done())')
   assert.equal(third.ok, true)
   assert.equal(third.output, "{'arrived': True} True\n")
-  assert.deepEqual(record(third), [])
 })
 
 test('a stop cancels the calls that run in the background', async t => {
@@ -120,10 +102,8 @@ h = arm.start("base.move")
 time.sleep(30)`, { timeoutMs: 300 })
   assert.equal(result.ok, false)
   assert.equal(result.interrupted, 'timeout')
-  assert.equal(result.ended, false)
-  assert.match(result.error, /KeyboardInterrupt$/)
+  assert.equal(result.output, '')
   assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
-  assert.deepEqual(record(result), [['base.move', 'stopped', true, false]])
   const next = await operations.codeRun('s', `try:
   h.wait()
 except ToolStopped:
@@ -133,19 +113,28 @@ except ToolStopped:
 })
 
 test('reset and the end of a conversation cancel its running calls', async t => {
-  const { operations, gateway, home } = await setupCode(t, {
+  const { operations, gateway } = await setupCode(t, {
     'base.move': { semantics: 'action', hang: true },
   })
   await operations.codeRun('a', `${ARM}h = arm.start("base.move")`)
-  const reset = await operations.codeRun('a', 'h', { reset: true })
+  const reset = await operations.codeRun('a', 'print(h)', { reset: true })
   assert.equal(reset.ok, false)
-  assert.match(reset.error, /NameError/)
+  assert.match(reset.output, /NameError/)
   assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
-  assert.deepEqual(record(reset), [['base.move', 'stopped', true, true]])
   await operations.codeRun('b', `${ARM}h = arm.start("base.move")`)
   await operations.codeDispose('b')
   assert.equal(gateway.seen.includes('POST /invocations/inv-2/cancel'), true)
-  await eventLog(home, '"session":"b","cancelled":1,"unconfirmed":[]')
+})
+
+test('a crash of the session cancels its running calls', async t => {
+  const { operations, gateway } = await setupCode(t, {
+    'base.move': { semantics: 'action', hang: true },
+  })
+  const result = await operations.codeRun('s', `${ARM}import os
+arm.start("base.move")
+os._exit(3)`)
+  assert.equal(result.crashed, 'exit code 3')
+  assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
 })
 
 test('an abnormal receipt is judged the same way by a call and by start()', async t => {
@@ -176,43 +165,43 @@ test('a failed dispatch response that names an invocation is followed by a call 
   const done = await operations.codeRun('s', `${ARM}print(arm.odd.late(), arm.start("odd.late").wait())`)
   assert.equal(done.ok, true)
   assert.equal(done.output, "{'n': 1} {'n': 1}\n")
-  assert.deepEqual(done.calls.map(call => [call.status, call.invocationId]), [['succeeded', 'inv-1'], ['succeeded', 'inv-2']])
   const stopped = await operations.codeRun('s', 'arm.odd.hang()', { timeoutMs: 300 })
   assert.equal(stopped.interrupted, 'timeout')
   assert.equal(gateway.seen.includes('POST /invocations/inv-3/cancel'), true)
-  assert.deepEqual(stopped.calls.map(call => [call.status, call.invocationId, call.cancelRequested]), [['stopped', 'inv-3', true]])
 })
 
-test('the end of a conversation logs actions whose stop was not confirmed, including ones accepted late', async t => {
-  const { operations, gateway, home } = await setupCode(t, {
-    'base.move': { semantics: 'action', hang: true, acceptAfterMs: 300, cancel: 'ignored' },
+test('the end of a conversation also cancels an action the gateway accepts only afterwards', async t => {
+  const { operations, gateway } = await setupCode(t, {
+    'base.move': { semantics: 'action', hang: true, acceptAfterMs: 300 },
   })
   const b = operations.codeRun('b', `${ARM}import time
 h = arm.start("base.move")
 time.sleep(30)`)
   const c = operations.codeRun('c', `${ARM}arm.base.move()`)
-  await new Promise(resolve => setTimeout(resolve, 100))
+  await new Promise(resolve => setTimeout(resolve, 200))
   assert.equal(gateway.seen.filter(entry => entry === 'POST /tools/base.move:invoke').length, 2)
   await Promise.all([operations.codeDispose('b'), operations.codeDispose('c')])
-  await Promise.all([b, c])
-  const cancels = gateway.seen.filter(entry => entry.startsWith('POST /invocations/') && entry.endsWith('/cancel'))
-  assert.deepEqual([...cancels].sort(), ['POST /invocations/inv-1/cancel', 'POST /invocations/inv-2/cancel'])
-  await eventLog(home, '"session":"b","cancelled":1')
-  const log = await eventLog(home, '"session":"c","cancelled":1')
-  const events = log
-    .split('\n')
-    .filter(line => line.includes('"event":"code.dispose"'))
-    .map(line => JSON.parse(line))
-  assert.deepEqual(events.map(event => event.session).sort(), ['b', 'c'])
-  for (const event of events) {
-    assert.equal(event.cancelled, 1)
-    assert.equal(event.unconfirmed.length, 1)
-    const item = event.unconfirmed[0]
-    assert.deepEqual(Object.keys(item).sort(), ['invocationId', 'skill', 'tool'])
-    assert.equal(item.skill, 'forge2-minimal')
-    assert.equal(item.tool, 'base.move')
-  }
-  assert.notEqual(events[0].unconfirmed[0].invocationId, events[1].unconfirmed[0].invocationId)
+  assert.equal((await b).interrupted, 'aborted')
+  assert.equal((await c).interrupted, 'aborted')
+  const cancels = gateway.seen.filter(entry => entry.endsWith('/cancel'))
+  assert.deepEqual(cancels.sort(), ['POST /invocations/inv-1/cancel', 'POST /invocations/inv-2/cancel'])
+})
+
+test('a call whose cancellation is not confirmed ends as OutcomeUnknown', async t => {
+  const { operations } = await setupCode(t, {
+    'base.move': { semantics: 'action', hang: true, cancel: 'ignored' },
+  })
+  const clientFor = operations.clientFor.bind(operations)
+  operations.clientFor = async name => Object.assign(await clientFor(name), { cancelGraceMs: 200 })
+  const stopped = await operations.codeRun('s', `${ARM}h = arm.start("base.move")
+arm.base.move()`, { timeoutMs: 300 })
+  assert.equal(stopped.interrupted, 'timeout')
+  assert.ok(stopped.elapsedMs < 2000)
+  const next = await operations.codeRun('s', `try:
+  h.wait()
+except OutcomeUnknown as e:
+  print(e.retryable, h.cancel())`)
+  assert.equal(next.output, 'False unknown\n')
 })
 
 test('a stop while start() waits for the gateway to accept still cancels the call', async t => {
@@ -223,9 +212,8 @@ test('a stop while start() waits for the gateway to accept still cancels the cal
 h = arm.start("base.move")
 time.sleep(30)`, { timeoutMs: 100 })
   assert.equal(result.interrupted, 'timeout')
-  assert.match(result.error, /KeyboardInterrupt$/)
+  assert.equal(result.output, '')
   assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
-  assert.deepEqual(record(result), [['base.move', 'stopped', true, false]])
 })
 
 test('a query can be started too, and start() returns before it finishes', async t => {
@@ -239,5 +227,4 @@ quick = time.monotonic() - started < 0.2
 print(quick, h.wait(), h.done(), h.invocation_id)`)
   assert.equal(result.ok, true)
   assert.equal(result.output, "True {'n': 1} True None\n")
-  assert.deepEqual(record(result), [['camera.look', 'succeeded', false, false]])
 })
