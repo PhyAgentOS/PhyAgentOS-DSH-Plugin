@@ -195,6 +195,49 @@ except ToolError as e:
   assert.equal(caught.output, "GRASP_SLIPPED_OR_EMPTY True {'width': 0} dual-arm manipulation.pick inv-3\n")
 })
 
+test('a caught ToolError prints its code and details, with str() and with repr()', async t => {
+  const h = host({
+    'motion.move_pose': failed('failed', 'MOTION_INVALID_ARGUMENT', 'resolve requires exactly the documented arguments', {
+      details: { missing: ['axis_angle_rad'] },
+      tool: 'motion.move_pose',
+    }),
+    'motion.home': failed('unknown', undefined, 'connection lost', { tool: 'motion.home' }),
+  })
+  const { kernel } = await startKernel(t, h.dispatch)
+  const result = await kernel.run(`${ARM}for tool in ["motion.move_pose", "motion.home"]:
+  try:
+    arm.call(tool)
+  except Exception as e:
+    print(e)
+    print({"error": e})`)
+  assert.equal(result.ok, true)
+  assert.equal(result.output, String.raw`MOTION_INVALID_ARGUMENT: resolve requires exactly the documented arguments (dual-arm motion.move_pose)
+details: {"missing": ["axis_angle_rad"]}
+{'error': ToolError('MOTION_INVALID_ARGUMENT: resolve requires exactly the documented arguments (dual-arm motion.move_pose)\ndetails: {"missing": ["axis_angle_rad"]}')}
+connection lost (dual-arm motion.home)
+{'error': OutcomeUnknown('connection lost (dual-arm motion.home)')}
+`)
+})
+
+test('a name that is neither a tool nor a group of tools is an AttributeError that says how to list the tools', async t => {
+  const h = host()
+  const { kernel } = await startKernel(t, h.dispatch)
+  const probed = await kernel.run(`${ARM}print([hasattr(arm, name) for name in ["motion", "camera", "get", "mot"]])
+print([hasattr(arm.motion, name) for name in ["home", "move_pose", "move", "fly"]])
+print(hasattr(arm.motion.home, "look"))`)
+  assert.equal(probed.output, '[True, True, False, False]\n[True, True, False, False]\nFalse\n')
+  const group = await kernel.run('arm.tool_specs')
+  assert.equal(group.ok, false)
+  assert.equal(group.output, `Traceback (cell 2):
+  line 1: arm.tool_specs
+AttributeError: dual-arm has no tool or group 'tool_specs'; print(forge.skill("dual-arm")) lists the tools`)
+  const tool = await kernel.run('arm.motion.fly()')
+  assert.equal(tool.output, `Traceback (cell 3):
+  line 1: arm.motion.fly()
+AttributeError: dual-arm has no tool or group 'motion.fly'; print(forge.skill("dual-arm")) lists the tools`)
+  assert.deepEqual(h.toolCalls(), [])
+})
+
 test('a tool may have a parameter named tool_id', async t => {
   const sent = []
   const { kernel } = await startKernel(t, async (method, params) => {

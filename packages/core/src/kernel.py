@@ -101,12 +101,6 @@ def _describe_error(error):
     if lines:
         lines = [f'Traceback (cell {_CELL}):', *lines[-6:]]
     lines.append(''.join(traceback.format_exception_only(type(error), error)).rstrip('\n'))
-    if isinstance(error, ToolError) and error.details is not None:
-        try:
-            details = json.dumps(error.details, ensure_ascii=False, default=repr)
-        except (TypeError, ValueError):
-            details = repr(error.details)
-        lines.append(f'details: {details}')
     return '\n'.join(lines)
 
 
@@ -406,7 +400,16 @@ class ToolError(Exception):
             text += ' [retryable]'
         if self.skill and self.tool:
             text += f' ({self.skill} {self.tool})'
+        if self.details is not None:
+            try:
+                details = json.dumps(self.details, ensure_ascii=False, default=repr)
+            except (TypeError, ValueError):
+                details = repr(self.details)
+            text += f'\ndetails: {details}'
         return text
+
+    def __repr__(self):
+        return f'{type(self).__name__}({str(self)!r})'
 
 
 class OutcomeUnknown(ToolError):
@@ -717,7 +720,7 @@ class _Skill:
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
-        return _ToolPath(self, name)
+        return _tool_path(self, name)
 
     def call(self, tool_id, /, *args, **kwargs):
         arguments = _merge_arguments('call', args, kwargs)
@@ -737,6 +740,14 @@ class _Skill:
         return Call(self._skill, tool_id, reply['call'], reply.get('invocation_id'))
 
 
+def _tool_path(handle, path):
+    """The tool or the group of tools at a path. Anything else is an AttributeError, so hasattr() tells the truth."""
+    if not any(f"{spec.get('tool_id', '')}.".startswith(f'{path}.') for spec in handle._specs):
+        raise AttributeError(
+            f'{handle._skill} has no tool or group {path!r}; print(forge.skill("{handle._skill}")) lists the tools')
+    return _ToolPath(handle, path)
+
+
 class _ToolPath:
     def __init__(self, handle, path):
         self._handle = handle
@@ -753,7 +764,7 @@ class _ToolPath:
     def __getattr__(self, name):
         if name.startswith('_'):
             raise AttributeError(name)
-        return _ToolPath(self._handle, f'{self._path}.{name}')
+        return _tool_path(self._handle, f'{self._path}.{name}')
 
     def __call__(self, *args, **kwargs):
         return self._handle.call(self._path, *args, **kwargs)

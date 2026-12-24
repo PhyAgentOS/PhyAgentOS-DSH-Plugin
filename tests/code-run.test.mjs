@@ -129,7 +129,7 @@ test('a tool the skill does not have is refused without asking the gateway', asy
     'camera.look': { semantics: 'query', result: ok({ n: 1 }) },
   })
   const result = await operations.codeRun('s', `${ARM}try:
-  arm.camera.lok()
+  arm.call("camera.lok")
 except ToolError as e:
   print(e.code)
 try:
@@ -139,7 +139,7 @@ except ToolError as e:
   assert.equal(result.ok, true)
   assert.equal(result.output, 'FORGE_CODE_UNKNOWN_TOOL\nFORGE_CODE_UNKNOWN_TOOL\n')
   assert.equal(gateway.seen.some(entry => entry.includes(':invoke')), false)
-  const uncaught = await operations.codeRun('s', 'arm.motion.fly()')
+  const uncaught = await operations.codeRun('s', 'arm.call("motion.fly")')
   assert.ok(uncaught.output.includes("ToolError: FORGE_CODE_UNKNOWN_TOOL: forge2-minimal has no tool 'motion.fly'"), uncaught.output)
 })
 
