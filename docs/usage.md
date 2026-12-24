@@ -87,15 +87,15 @@ pnpm dsh web
 `forge_code` 在 Python 会话里调用运行中 skill 的 Gateway 工具。每个对话有自己独立的会话，在这个对话的工作目录里运行；变量、导入和函数在多次调用之间保留，同一个对话后续的调用还能继续使用；不同对话互不影响。需要连续调用多个工具、根据结果做判断（循环、`if`、`try`）时用它；只调用一次、看一眼结果就用 `forge_tool_call`。会话支持 Forge 2 的 skill，第一次调用时会准备自己的虚拟环境。
 
 ```python
-print(forge.skills())          # 正在运行的 skill
-arm = forge.skill("dual-arm")  # skill 名和工具名只是示意
-print(arm)                     # 列出这个 skill 的工具
-view = arm.camera.look(camera="top")     # 调用一个工具并等它结束
+print(forge.skills())            # 正在运行的 skill
+myarm = forge.skill("dual-arm")  # skill 名和工具名只是示意
+print(myarm)                     # 列出这个 skill 的工具
+view = myarm.camera.look(camera="top")   # 调用一个工具并等它结束
 show(view["image"], caption="top view")  # 把图片交给模型
-left = arm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # 发出后立刻返回句柄
-right = arm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
+left = myarm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # 发出后立刻返回句柄
+right = myarm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
 left.wait()
-right.wait()                   # 两个动作同时执行
+right.wait()                     # 两个动作同时执行
 ```
 
 - 返回给模型的只有三样：代码 `print` 的内容、`show(x)` 过的图片、没接住的错误（出错的行和错误信息）。最后一行的值不会自动显示。

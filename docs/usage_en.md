@@ -87,15 +87,15 @@ The two built-in skills are agent instructions, not downloaded robot runtimes. A
 `forge_code` calls the Gateway tools of running skills from a Python session. Each conversation has its own session, which runs in the working directory of that conversation: variables, imports and functions stay between calls, so later calls in the same conversation can keep using them, and other conversations are separate. Use it when you need several tool calls with decisions between them (loops, `if`, `try`); use `forge_tool_call` when you only need one call and a look at its result. The session supports Forge 2 skills and sets up its own virtual environment on the first call.
 
 ```python
-print(forge.skills())          # running skills
-arm = forge.skill("dual-arm")  # skill and tool names are examples
-print(arm)                     # lists the skill's tools
-view = arm.camera.look(camera="top")     # call a tool and wait for it
+print(forge.skills())            # running skills
+myarm = forge.skill("dual-arm")  # skill and tool names are examples
+print(myarm)                     # lists the skill's tools
+view = myarm.camera.look(camera="top")   # call a tool and wait for it
 show(view["image"], caption="top view")  # give the image to the model
-left = arm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # returns a handle at once
-right = arm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
+left = myarm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # returns a handle at once
+right = myarm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
 left.wait()
-right.wait()                   # both actions run at the same time
+right.wait()                     # both actions run at the same time
 ```
 
 - Three things are returned to the model: what the code prints, the images it passes to `show(x)`, and an uncaught error (the failing line and the error message). The value of the last line is not shown by itself.

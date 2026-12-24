@@ -6,6 +6,7 @@ import { after, test } from 'node:test'
 
 import { ForgeError, newCodeFile } from '../packages/core/lib/index.js'
 import { setupCode } from './support/code.mjs'
+import { startKernel } from './support/kernel.mjs'
 
 register('../scripts/support/stub-loader.mjs', import.meta.url)
 const { registerForgeTools } = await import('../packages/skill/lib/tools.js')
@@ -215,6 +216,26 @@ test('the code is shown on the call card', () => {
 test('the description says what is returned', () => {
   const { description } = forgeCode(returning(RESULT))
   assert.ok(description.includes('Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.'), description)
+})
+
+test('the example in the description runs as written', async t => {
+  const example = forgeCode(returning(RESULT)).description.split('\n').filter(line => line.startsWith('  ')).map(line => line.slice(2))
+  const calls = []
+  const { kernel } = await startKernel(t, async (method, params) => {
+    if (method === 'skills') return { ok: true, value: ['dual-arm'] }
+    if (method === 'tools') return { ok: true, value: [{ tool_id: 'motion.move_pose', semantics: 'action' }] }
+    if (method === 'wait') return { ok: true, value: { finished: true, outputs: { arm: calls[params.call][2] } } }
+    if (method === 'tool' || method === 'start') calls.push([method, params.tool, params.arguments.arm])
+    return { ok: true, value: method === 'start' ? { call: calls.length - 1 } : null }
+  })
+  const result = await kernel.run(example.join('\n'))
+  assert.equal(result.ok, true, result.output)
+  assert.deepEqual(calls, [
+    ['tool', 'motion.move_pose', 'left'],
+    ['start', 'motion.move_pose', 'left'],
+    ['start', 'motion.move_pose', 'right'],
+  ])
+  assert.ok(result.output.endsWith("{'arm': 'left'} {'arm': 'right'}\n"), result.output)
 })
 
 test('finalizeContent puts text and images back when DSH aborted the call, and leaves other results alone', async () => {
