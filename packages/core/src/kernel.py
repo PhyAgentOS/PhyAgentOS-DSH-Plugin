@@ -530,96 +530,93 @@ _TYPE_NAMES = {
 
 def _ref_name(ref):
     for prefix in ('#/$defs/', '#/definitions/'):
-        if ref.startswith(prefix):
+        if isinstance(ref, str) and ref.startswith(prefix):
             return ref[len(prefix):]
     return None
 
 
+def _resolve(schema, root, refs):
+    """A schema with $ref followed and null set aside: the schema, the names followed, whether null is allowed."""
+    if not isinstance(schema, dict):
+        return {}, refs, False
+    ref = schema.get('$ref')
+    name = _ref_name(ref)
+    if name is not None and name not in refs:
+        definitions = root.get('$defs' if ref.startswith('#/$defs/') else 'definitions')
+        target = definitions.get(name) if isinstance(definitions, dict) else None
+        if isinstance(target, dict):
+            beside = {key: value for key, value in schema.items() if key != '$ref'}
+            return _resolve({**target, **beside}, root, refs + (name,))
+    types = schema.get('type')
+    if isinstance(types, list) and 'null' in types:
+        types = [item for item in types if item != 'null']
+        schema = {**schema, 'type': types[0] if len(types) == 1 else types}
+        return schema, refs, 'enum' not in schema
+    for key in ('anyOf', 'oneOf'):
+        options = schema.get(key)
+        if isinstance(options, list):
+            rest = [option for option in options if not (isinstance(option, dict) and option.get('type') == 'null')]
+            nullable = len(rest) < len(options)
+            if len(rest) == 1 and isinstance(rest[0], dict):
+                beside = {item: value for item, value in schema.items() if item != key}
+                schema, refs, inner = _resolve({**rest[0], **beside}, root, refs)
+                return schema, refs, nullable or inner
+            return {**schema, key: rest}, refs, nullable
+    return schema, refs, False
+
+
+def _fields(schema):
+    """The fields an object schema declares, as (name, schema, required), or None when it declares none."""
+    properties = schema.get('properties') if isinstance(schema, dict) else None
+    if not isinstance(properties, dict):
+        return None
+    required = schema.get('required')
+    if not isinstance(required, list):
+        required = []
+    return [(name, value, name in required) for name, value in properties.items()]
+
+
 def _type_name(name, schema, root, refs):
     if name == 'array':
-        items = schema.get('items')
-        if isinstance(items, dict):
-            element = _type_text(items, root, refs)
-            if element != 'any':
-                return f'list[{element}]'
-        return 'list'
-    properties = schema.get('properties')
-    if name == 'object' and isinstance(properties, dict) and properties:
-        required = schema.get('required')
-        optional = set(properties) - set(required if isinstance(required, list) else [])
-        fields = (f"{key}{'?' if key in optional else ''}: {_type_text(value, root, refs)}"
-                  for key, value in properties.items())
-        return f"{{{', '.join(fields)}}}"
+        element = _type_text(schema.get('items'), root, refs)
+        return 'list' if element == 'any' else f'list[{element}]'
+    fields = _fields(schema)
+    if name == 'object' and fields:
+        parts = (f"{key}{'' if required else '?'}: {_type_text(value, root, refs)}" for key, value, required in fields)
+        return f"{{{', '.join(parts)}}}"
     return _TYPE_NAMES.get(name, 'any')
 
 
 def _type_text(schema, root, refs=()):
-    if not isinstance(schema, dict):
-        return 'any'
-    ref = schema.get('$ref')
-    if isinstance(ref, str):
-        name = _ref_name(ref)
-        if name is None:
-            return 'any'
-        if ref.startswith('#/$defs/'):
-            definitions = root.get('$defs')
-        else:
-            definitions = root.get('definitions')
-        target = definitions.get(name) if isinstance(definitions, dict) else None
-        if isinstance(target, dict) and name not in refs:
-            return _type_text(target, root, refs + (name,))
-        return name
+    schema, refs, _ = _resolve(schema, root, refs)
+    if '$ref' in schema:
+        return _ref_name(schema['$ref']) or 'any'
+    if 'const' in schema:
+        return repr(schema['const'])
     enum = schema.get('enum')
     if isinstance(enum, list):
         return '|'.join(repr(value) for value in enum)
     for key in ('anyOf', 'oneOf'):
-        options = schema.get(key)
-        if isinstance(options, list):
-            parts = []
-            for option in options:
-                if isinstance(option, dict) and option.get('type') == 'null':
-                    continue
-                parts.append(_type_text(option, root, refs))
-            return '|'.join(parts) if parts else 'any'
-    schema_type = schema.get('type')
-    if isinstance(schema_type, list):
-        parts = [_type_name(item, schema, root, refs) for item in schema_type if item != 'null']
-        return '|'.join(parts) if parts else 'any'
-    if isinstance(schema_type, str):
-        return _type_name(schema_type, schema, root, refs)
-    return 'any'
-
-
-def _tool_parameters(spec):
-    schema = spec.get('input_schema')
-    if not isinstance(schema, dict):
-        return None
-    properties = schema.get('properties')
-    if not isinstance(properties, dict):
-        return None
-    required = schema.get('required')
-    required_names = set(required) if isinstance(required, list) else set()
-    names = [name for name in properties if name in required_names]
-    names.extend(name for name in properties if name not in required_names)
-    return schema, properties, required_names, names
+        if key in schema:
+            return '|'.join(_type_text(option, root, refs) for option in schema[key]) or 'any'
+    types = schema.get('type')
+    names = types if isinstance(types, list) else [types]
+    return '|'.join(_type_name(name, schema, root, refs) for name in names) or 'any'
 
 
 def _signature(spec):
     tool_id = spec.get('tool_id', '')
-    parameters = _tool_parameters(spec)
-    if parameters is None:
+    schema = spec.get('input_schema')
+    fields = _fields(schema)
+    if fields is None:
         return f'{tool_id}(...)'
-    schema, properties, required_names, names = parameters
     parts = []
-    for name in names:
-        prop = properties.get(name)
-        if not isinstance(prop, dict):
-            prop = {}
-        type_text = _type_text(prop, schema)
-        if name in required_names:
+    for name, value, required in sorted(fields, key=lambda field: not field[2]):
+        type_text = _type_text(value, schema)
+        if required:
             parts.append(f'{name}: {type_text}')
-        elif 'default' in prop:
-            parts.append(f'{name}: {type_text} = {repr(prop["default"])}')
+        elif isinstance(value, dict) and 'default' in value:
+            parts.append(f'{name}: {type_text} = {value["default"]!r}')
         else:
             parts.append(f'{name}?: {type_text}')
     return f"{tool_id}({', '.join(parts)})"
@@ -647,15 +644,84 @@ def _tool_line(spec):
 
 
 def _tool_listing(label, specs):
-    ordered = sorted(specs, key=lambda spec: spec.get('tool_id', ''))
-    noun = 'tool' if len(ordered) == 1 else 'tools'
-    lines = [f'{label} ({len(ordered)} {noun})']
-    lines.extend(_tool_line(spec) for spec in ordered)
+    noun = 'tool' if len(specs) == 1 else 'tools'
+    return '\n'.join([f'{label} ({len(specs)} {noun})', *map(_tool_line, specs)])
+
+
+_COMPARISONS = {'exclusiveMinimum': '>', 'minimum': '>=', 'exclusiveMaximum': '<', 'maximum': '<='}
+_NOT_RULES = {
+    'type', 'const', 'enum', 'properties', 'required', 'items', 'title', '$ref', '$schema', '$defs', 'definitions',
+}
+
+
+def _rules(schema, root, refs):
+    """What a schema asks of a value besides its type. A rule without a short form is given as the skill wrote it."""
+    rules = [f'{sign} {schema[key]}' for key, sign in _COMPARISONS.items() if key in schema]
+    for key, value in schema.items():
+        if key in _COMPARISONS or key in _NOT_RULES or (key == 'additionalProperties' and isinstance(value, bool)):
+            continue
+        rules.append(f'{key} {json.dumps(value, ensure_ascii=False)}')
+    if 'items' in schema:
+        items, refs, _ = _resolve(schema['items'], root, refs)
+        rules.extend(f'each {rule}' for rule in _rules(items, root, refs))
+    return rules
+
+
+def _help_line(head, schema, root, refs=()):
+    """`head`, then the default, the rules and the description of its schema."""
+    schema = dict(schema)
+    if 'default' in schema:
+        head += f' = {schema.pop("default")!r}'
+    description = schema.pop('description', None)
+    rules = _rules(schema, root, refs)
+    if rules:
+        head += f"  ({', '.join(rules)})"
+    return f'{head}  {description}' if description else head
+
+
+def _help_type(schema, root, refs):
+    """A type, and the lines for the fields inside it when naming them in the type would leave something out."""
+    schema, refs, nullable = _resolve(schema, root, refs)
+    text = _type_text(schema, root, refs)
+    lines = []
+    if schema.get('type') == 'array':
+        element, lines = _help_type(schema.get('items'), root, refs)
+        if element != 'any':
+            text = f'list[{element}]'
+    elif _fields(schema):
+        lines = _help_fields(schema, root, refs)
+        if text == f"{{{', '.join(lines)}}}":
+            lines = []
+        else:
+            text = 'dict'
+    return f'{text}|None' if nullable else text, lines
+
+
+def _help_fields(schema, root, refs=()):
+    lines = []
+    for name, value, required in _fields(schema) or ():
+        text, inside = _help_type(value, root, refs)
+        value, inner_refs, _ = _resolve(value, root, refs)
+        lines.append(_help_line(f"{name}{'' if required else '?'}: {text}", value, root, inner_refs))
+        lines.extend(f'  {line}' for line in inside)
+    return lines
+
+
+def _tool_help(spec):
+    """All a skill says about a tool, one line per field."""
+    lines = [f"{spec.get('tool_id', '')}  {spec.get('semantics', '')}"]
+    if spec.get('description'):
+        lines.append(spec['description'].strip())
+    for part in ('input', 'output'):
+        schema = spec.get(f'{part}_schema') or {}
+        head = _help_line(f'{part}:', schema, schema)
+        fields = _help_fields(schema, schema)
+        if fields or head != f'{part}:':
+            lines.append(head)
+            lines.extend(f'  {line}' for line in fields)
+        elif part == 'input':
+            lines.append('input: not declared' if _fields(schema) is None else 'input: none')
     return '\n'.join(lines)
-
-
-def _tool_head(spec):
-    return f"{_signature(spec)}  {spec.get('semantics', '')}"
 
 
 def _merge_arguments(name, args, kwargs):
@@ -718,8 +784,7 @@ class Call:
 class _Skill:
     def __init__(self, skill, specs):
         self._skill = skill
-        self._specs = specs
-        self._by_id = {spec.get('tool_id'): spec for spec in specs}
+        self._specs = sorted(specs, key=lambda spec: spec.get('tool_id', ''))
 
     def __repr__(self):
         return _tool_listing(self._skill, self._specs)
@@ -759,14 +824,14 @@ class _ToolPath:
     def __init__(self, handle, path):
         self._handle = handle
         self._path = path
+        self._specs = [spec for spec in handle._specs if spec.get('tool_id') == path] or [
+            spec for spec in handle._specs if spec.get('tool_id', '').startswith(f'{path}.')]
 
     def __repr__(self):
-        spec = self._spec()
-        if spec is not None:
-            return _tool_head(spec)
-        prefix = self._path + '.'
-        specs = [item for item in self._handle._specs if item.get('tool_id', '').startswith(prefix)]
-        return _tool_listing(f'{self._handle._skill} {self._path}', specs)
+        spec = self._specs[0]
+        if spec.get('tool_id') == self._path:
+            return f"{_signature(spec)}  {spec.get('semantics', '')}"
+        return _tool_listing(f'{self._handle._skill} {self._path}', self._specs)
 
     def __getattr__(self, name):
         if name.startswith('_'):
@@ -775,9 +840,6 @@ class _ToolPath:
 
     def __call__(self, *args, **kwargs):
         return self._handle.call(self._path, *args, **kwargs)
-
-    def _spec(self):
-        return self._handle._by_id.get(self._path)
 
 
 class _Forge:
@@ -791,45 +853,12 @@ class _Forge:
 _FORGE = _Forge()
 
 
-def _print_tool_help(spec):
-    print(_tool_head(spec))
-    description = spec.get('description')
-    if isinstance(description, str) and description:
-        print(description)
-    parameters = _tool_parameters(spec)
-    if parameters is None:
-        return
-    schema, properties, required_names, names = parameters
-    for name in names:
-        prop = properties.get(name)
-        if not isinstance(prop, dict):
-            prop = {}
-        type_text = _type_text(prop, schema)
-        if name in required_names:
-            line = f'  {name} (required): {type_text}'
-        else:
-            line = f'  {name}: {type_text}'
-            if 'default' in prop:
-                line += f' = {repr(prop["default"])}'
-        description = prop.get('description')
-        if isinstance(description, str) and description:
-            line += f'  {description}'
-        print(line)
-
-
 def help(x):
-    """Print the tools of a handle or group, a tool's documentation, or an object's documentation."""
-    if isinstance(x, _ToolPath):
-        spec = x._spec()
-        if spec is not None:
-            _print_tool_help(spec)
-            return
-        print(repr(x))
-        return
-    if isinstance(x, _Skill):
-        print(repr(x))
-        return
-    print(pydoc.render_doc(x, renderer=pydoc.plaintext))
+    """Print a tool in detail, every tool of a handle or a group in detail, or an object's documentation."""
+    if isinstance(x, (_Skill, _ToolPath)):
+        print('\n\n'.join(map(_tool_help, x._specs)))
+    else:
+        print(pydoc.render_doc(x, renderer=pydoc.plaintext))
 
 
 def _main():

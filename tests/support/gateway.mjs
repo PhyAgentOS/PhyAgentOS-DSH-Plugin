@@ -12,7 +12,7 @@ const TERMINAL_EVENTS = {
 /**
  * A Gateway on a free local port, closed with the test.
  * `tools` maps a tool id of the form "<endpoint>.<operation>" to
- * { semantics, result?, http?, error?, hang?, durationMs?, acceptAfterMs?, acceptStatus?, noInvocationId?, cancel?, events?, statusFirst?, statusAfterCancel?, resultAfterCancel?, stallAfterCancel? }.
+ * { semantics, outputSchema?, result?, http?, error?, hang?, durationMs?, acceptAfterMs?, acceptStatus?, noInvocationId?, cancel?, events?, statusFirst?, statusAfterCancel?, resultAfterCancel?, stallAfterCancel? }.
  * `statusFirst` is the HTTP status of the first status read of an invocation.
  * Returns { url, seen, bodies }: `seen` lists every request as "METHOD /path", in order;
  * `bodies` maps "METHOD /path" to the parsed JSON body of the last such request.
@@ -150,6 +150,7 @@ export async function startGateway(t, tools) {
               operation: dot < 0 ? '' : toolId.slice(dot + 1),
               description: '',
               input_schema: { type: 'object', properties: {} },
+              output_schema: config.outputSchema ?? { type: 'object' },
             }
           }),
         },

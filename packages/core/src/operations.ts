@@ -910,6 +910,7 @@ export class ForgeOperations {
             semantics: tool.semantics,
             description: raw['description'],
             input_schema: raw['input_schema'],
+            output_schema: raw['output_schema'],
           }
         }),
       }

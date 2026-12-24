@@ -47,6 +47,21 @@ arm.manipulation.place()`)
   assert.equal(log.includes('乐事薯片'), false)
 })
 
+test('help(tool) shows the output fields the gateway declares for the tool', async t => {
+  const { operations } = await setupCode(t, {
+    'gripper.set': {
+      semantics: 'action',
+      outputSchema: { type: 'object', required: ['width_m'], properties: { width_m: { type: 'number', minimum: 0 } } },
+    },
+  })
+  const result = await operations.codeRun('s', `${ARM}help(arm.gripper.set)`)
+  assert.equal(result.output, `gripper.set  action
+input: none
+output:
+  width_m: float  (>= 0)
+`)
+})
+
 test('an action returns its outputs, and status fields inside them are left to the code', async t => {
   const { operations } = await setupCode(t, {
     'gripper.set': {

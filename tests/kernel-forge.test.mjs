@@ -19,6 +19,7 @@ const SPECS = [
       },
       $defs: { Frame: { type: 'string', enum: ['base', 'tool'] } },
     },
+    output_schema: { type: 'object', properties: { reached: { type: 'boolean' } }, required: ['reached'] },
   },
   { tool_id: 'motion.home', semantics: 'action', description: 'Go home.', input_schema: { type: 'object', properties: {} } },
   { tool_id: 'camera.look', semantics: 'query', description: 'Take a picture.', input_schema: { type: 'object', properties: {} } },
@@ -35,16 +36,35 @@ const LISTING_A = `dual-arm (5 tools)
   ${MOVE_POSE}  action  Move one arm.
   weird-id(...)  query
 `
-const LISTING_B = `${MOVE_POSE}  action
-Move one arm. Long text that is not shown.
-  arm (required): 'left'|'right'
-  xyz: list[float]
-  speed: float = 0.1  m/s
-  frame: 'base'|'tool'
-`
-const LISTING_C = `dual-arm motion (2 tools)
+const LISTING_B = `dual-arm motion (2 tools)
   motion.home()  action  Go home.
   ${MOVE_POSE}  action  Move one arm.
+`
+const MOVE_POSE_HELP = `motion.move_pose  action
+Move one arm. Long text that is not shown.
+input:
+  arm: 'left'|'right'
+  xyz?: list[float]
+  speed?: float|None = 0.1  m/s
+  frame?: 'base'|'tool'
+output:
+  reached: bool
+`
+const MOTION_HELP = `motion.home  action
+Go home.
+input: none
+
+${MOVE_POSE_HELP}`
+const ARM_HELP = `camera.look  query
+Take a picture.
+input: none
+
+manipulation.pick  action
+input: not declared
+
+${MOTION_HELP}
+weird-id  query
+input: not declared
 `
 
 function host(replies = {}) {
@@ -149,7 +169,7 @@ arm.motion.move_pose(arm="left", xyz=Array())`)
   assert.equal(after.output, '2\n')
 })
 
-test('print(handle) lists the tools, help(tool) explains one; types read anyOf, $ref and defaults', async t => {
+test('print(handle) lists the tools, help(tool) shows one in detail; types read anyOf, $ref and defaults', async t => {
   const { dispatch } = host()
   const { kernel } = await startKernel(t, dispatch)
   const printed = await kernel.run(`${ARM}print(arm)`)
@@ -157,7 +177,7 @@ test('print(handle) lists the tools, help(tool) explains one; types read anyOf, 
   assert.equal(printed.output, LISTING_A)
   const helped = await kernel.run('help(arm.motion.move_pose)')
   assert.equal(helped.ok, true)
-  assert.equal(helped.output, LISTING_B)
+  assert.equal(helped.output, MOVE_POSE_HELP)
 })
 
 test('the fields of an object parameter are listed, in lists, behind $ref and beside null too', async t => {
@@ -190,29 +210,99 @@ test('the fields of an object parameter are listed, in lists, behind $ref and be
   const { kernel } = await startKernel(t, async method => ({ ok: true, value: method === 'tools' ? [spec] : ['dual-arm'] }))
   const delta = "{x: float, y: float, frame?: 'base'|'tool'}"
   const steps = 'list[{name: str, then?: Step}]'
-  const head = `motion.follow(delta: ${delta}, steps: ${steps}, turn?: {z: float}, held?: dict)  action`
   const printed = await kernel.run(`${ARM}print(arm)`)
-  assert.equal(printed.output, `dual-arm (1 tool)\n  ${head}  Follow a path.\n`)
+  assert.equal(printed.output, `dual-arm (1 tool)
+  motion.follow(delta: ${delta}, steps: ${steps}, turn?: {z: float}, held?: dict)  action  Follow a path.
+`)
   const helped = await kernel.run('help(arm.motion.follow)')
-  assert.equal(helped.output, `${head}
+  assert.equal(helped.output, `motion.follow  action
 Follow a path.
-  delta (required): ${delta}
-  steps (required): ${steps}
-  turn: {z: float}
-  held: dict
+input:
+  delta: ${delta}
+  steps: ${steps}
+  turn?: {z: float}|None
+  held?: dict
 `)
 })
 
-test('a group of tools prints and helps like a handle; names starting with _ are not tools', async t => {
+test('help(tool) shows everything the skill says about a field: range, default, null, description and other rules', async t => {
+  const spec = {
+    tool_id: 'motion.follow',
+    semantics: 'action',
+    description: 'Follow a path.\n',
+    input_schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['steps'],
+      anyOf: [{ required: ['offset'] }, { required: ['limits'] }],
+      properties: {
+        steps: { type: 'array', minItems: 1, items: { $ref: '#/$defs/Step' }, description: 'In order.' },
+        offset: {
+          type: ['object', 'null'],
+          required: ['x', 'y'],
+          properties: { x: { type: 'number' }, y: { type: 'number' } },
+          description: 'In metres.',
+        },
+        limits: { type: 'array', maxItems: 2, items: { type: 'number', minimum: 0, exclusiveMaximum: 1.5 } },
+        mode: { type: 'string', pattern: '^[a-z]+$', default: 'auto' },
+        joints: { type: 'object', additionalProperties: { type: 'number' } },
+        labels: { type: 'array', items: { type: ['string', 'null'] } },
+        reference: { const: 'current' },
+      },
+      $defs: {
+        Step: {
+          type: 'object',
+          required: ['duration_s'],
+          properties: {
+            vx: { type: 'number', description: 'Forward +, m/s.' },
+            duration_s: { type: 'number', maximum: 30, exclusiveMinimum: 0 },
+            then: { $ref: '#/$defs/Step' },
+          },
+        },
+      },
+    },
+    output_schema: {
+      type: 'object',
+      properties: { reached: { type: 'object', properties: { error_m: { type: ['number', 'null'] } } } },
+    },
+  }
+  const { kernel } = await startKernel(t, async method => ({ ok: true, value: method === 'tools' ? [spec] : ['dual-arm'] }))
+  const helped = await kernel.run(`${ARM}help(arm.motion.follow)`)
+  assert.equal(helped.output, `motion.follow  action
+Follow a path.
+input:  (anyOf [{"required": ["offset"]}, {"required": ["limits"]}])
+  steps: list[dict]  (minItems 1)  In order.
+    vx?: float  Forward +, m/s.
+    duration_s: float  (> 0, <= 30)
+    then?: Step
+  offset?: {x: float, y: float}|None  In metres.
+  limits?: list[float]  (maxItems 2, each >= 0, each < 1.5)
+  mode?: str = 'auto'  (pattern "^[a-z]+$")
+  joints?: dict  (additionalProperties {"type": "number"})
+  labels?: list[str|None]
+  reference?: 'current'
+output:
+  reached?: dict
+    error_m?: float|None
+`)
+})
+
+test('print() of a group lists its tools; help() of a group or a handle shows each tool in detail', async t => {
   const { dispatch } = host()
   const { kernel } = await startKernel(t, dispatch)
   const printed = await kernel.run(`${ARM}print(arm.motion)`)
   assert.equal(printed.ok, true)
-  assert.equal(printed.output, LISTING_C)
-  const helped = await kernel.run('help(arm.motion)')
-  assert.equal(helped.ok, true)
-  assert.equal(helped.output, LISTING_C)
-  const hidden = await kernel.run('print([hasattr(arm, "_repr_html_"), hasattr(arm.motion, "_x")])')
+  assert.equal(printed.output, LISTING_B)
+  const group = await kernel.run('help(arm.motion)')
+  assert.equal(group.output, MOTION_HELP)
+  const all = await kernel.run('help(arm)')
+  assert.equal(all.output, ARM_HELP)
+})
+
+test('names starting with _ are not tools', async t => {
+  const { dispatch } = host()
+  const { kernel } = await startKernel(t, dispatch)
+  const hidden = await kernel.run(`${ARM}print([hasattr(arm, "_repr_html_"), hasattr(arm.motion, "_x")])`)
   assert.equal(hidden.ok, true)
   assert.equal(hidden.output, '[False, False]\n')
 })
