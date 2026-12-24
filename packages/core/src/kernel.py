@@ -795,6 +795,8 @@ class _Skill:
         return _tool_path(self, name)
 
     def call(self, tool_id, /, *args, **kwargs):
+        """Call a tool by its id, wait until it has finished and return its outputs.
+        Pass the tool's arguments by keyword, or in a dict for names that are not Python names."""
         arguments = _merge_arguments('call', args, kwargs)
         return _rpc('tool', {
             'skill': self._skill,
@@ -803,6 +805,9 @@ class _Skill:
         })
 
     def start(self, tool_id, /, *args, **kwargs):
+        """Start a tool by its id and return at once. Pass its arguments by keyword or in a dict, as for call().
+        On the returned object, wait(timeout=None) returns the outputs, cancel() stops the tool
+        and done() tells whether it has finished."""
         arguments = _merge_arguments('start', args, kwargs)
         reply = _rpc('start', {
             'skill': self._skill,

@@ -299,6 +299,16 @@ test('print() of a group lists its tools; help() of a group or a handle shows ea
   assert.equal(all.output, ARM_HELP)
 })
 
+test('help() explains call() and start() of a handle', async t => {
+  const { dispatch } = host()
+  const { kernel } = await startKernel(t, dispatch)
+  const called = await kernel.run(`${ARM}help(arm.call)`)
+  assert.match(called.output, /wait until it has finished and return its outputs/)
+  const started = await kernel.run('help(arm.start)')
+  assert.match(started.output, /return at once/)
+  assert.match(started.output, /wait\(timeout=None\) returns the outputs, cancel\(\) stops the tool/)
+})
+
 test('names starting with _ are not tools', async t => {
   const { dispatch } = host()
   const { kernel } = await startKernel(t, dispatch)
