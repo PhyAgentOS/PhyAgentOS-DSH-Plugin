@@ -543,6 +543,13 @@ def _type_name(name, schema, root, refs):
             if element != 'any':
                 return f'list[{element}]'
         return 'list'
+    properties = schema.get('properties')
+    if name == 'object' and isinstance(properties, dict) and properties:
+        required = schema.get('required')
+        optional = set(properties) - set(required if isinstance(required, list) else [])
+        fields = (f"{key}{'?' if key in optional else ''}: {_type_text(value, root, refs)}"
+                  for key, value in properties.items())
+        return f"{{{', '.join(fields)}}}"
     return _TYPE_NAMES.get(name, 'any')
 
 

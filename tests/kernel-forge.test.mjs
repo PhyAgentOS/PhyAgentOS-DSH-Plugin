@@ -160,6 +160,49 @@ test('print(handle) lists the tools, help(tool) explains one; types read anyOf, 
   assert.equal(helped.output, LISTING_B)
 })
 
+test('the fields of an object parameter are listed, in lists, behind $ref and beside null too', async t => {
+  const spec = {
+    tool_id: 'motion.follow',
+    semantics: 'action',
+    description: 'Follow a path.',
+    input_schema: {
+      type: 'object',
+      required: ['delta', 'steps'],
+      properties: {
+        delta: {
+          type: 'object',
+          required: ['x', 'y'],
+          properties: { x: { type: 'number' }, y: { type: 'number' }, frame: { type: 'string', enum: ['base', 'tool'] } },
+        },
+        steps: { type: 'array', items: { $ref: '#/$defs/Step' } },
+        turn: { anyOf: [{ type: 'null' }, { type: 'object', required: ['z'], properties: { z: { type: 'number' } } }] },
+        held: { type: 'object' },
+      },
+      $defs: {
+        Step: {
+          type: 'object',
+          required: ['name'],
+          properties: { name: { type: 'string' }, then: { $ref: '#/$defs/Step' } },
+        },
+      },
+    },
+  }
+  const { kernel } = await startKernel(t, async method => ({ ok: true, value: method === 'tools' ? [spec] : ['dual-arm'] }))
+  const delta = "{x: float, y: float, frame?: 'base'|'tool'}"
+  const steps = 'list[{name: str, then?: Step}]'
+  const head = `motion.follow(delta: ${delta}, steps: ${steps}, turn?: {z: float}, held?: dict)  action`
+  const printed = await kernel.run(`${ARM}print(arm)`)
+  assert.equal(printed.output, `dual-arm (1 tool)\n  ${head}  Follow a path.\n`)
+  const helped = await kernel.run('help(arm.motion.follow)')
+  assert.equal(helped.output, `${head}
+Follow a path.
+  delta (required): ${delta}
+  steps (required): ${steps}
+  turn: {z: float}
+  held: dict
+`)
+})
+
 test('a group of tools prints and helps like a handle; names starting with _ are not tools', async t => {
   const { dispatch } = host()
   const { kernel } = await startKernel(t, dispatch)
