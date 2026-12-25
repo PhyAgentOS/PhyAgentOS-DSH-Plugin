@@ -127,9 +127,9 @@ def _format_error(error):
 
 
 def _thread_error(args):
-    """Print an uncaught error of a thread as usual, except one that a stop causes."""
-    if not STATE['stopped']:
-        threading.__excepthook__(args)
+    """Print an uncaught error of a thread, except one that a stop causes. As usual, sys.exit() only ends the thread."""
+    if not STATE['stopped'] and args.exc_type is not SystemExit:
+        sys.stderr.write(f'Exception in thread {args.thread.name}:\n{_format_error(args.exc_value)}\n')
 
 
 def _execute(source):
@@ -876,6 +876,8 @@ if sys.path:
 
 MODULE = types.ModuleType('__main__')
 sys.modules['__main__'] = MODULE
+# The code has forge already, but may import it all the same.
+sys.modules['forge'] = _FORGE
 NAMESPACE = MODULE.__dict__
 NAMESPACE.update({
     'forge': _FORGE,

@@ -485,6 +485,31 @@ print(arm.camera.look())`, { timeoutMs: 5000 })
   assert.deepEqual(h.toolCalls().map(call => call.tool), ['camera.look'])
 })
 
+test('an uncaught error of a thread names the thread and only the lines of the code', async t => {
+  const { kernel } = await startKernel(t, host({ 'manipulation.pick': failed('failed', 'EMPTY', 'nothing there') }).dispatch)
+  const result = await kernel.run(`${ARM}import sys, threading
+def work():
+  arm.manipulation.pick()
+for target in (work, sys.exit):
+  thread = threading.Thread(target=target, name="left arm")
+  thread.start()
+  thread.join()
+print("after")`)
+  assert.equal(result.ok, true)
+  assert.equal(result.output, `Exception in thread left arm:
+Traceback (cell 1):
+  line 4: arm.manipulation.pick()
+ToolError: EMPTY: nothing there (dual-arm manipulation.pick)
+after
+`)
+})
+
+test('forge can be imported, which changes nothing', async t => {
+  const { kernel } = await startKernel(t, host().dispatch)
+  const result = await kernel.run('import forge\nprint(forge.skills())\nfrom forge import skill\nprint(skill("dual-arm").camera.look())')
+  assert.equal(result.output, "['dual-arm']\n{'done': True}\n")
+})
+
 test('a thread that keeps calling tools does not keep the code from ending', async t => {
   const { kernel } = await startKernel(t, async method => {
     if (method === 'tool') await delay(5)

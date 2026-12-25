@@ -324,7 +324,7 @@ export async function bootstrapEnvironment(options: BootstrapOptions): Promise<B
 }
 
 /**
- * Create `<home>/support/code-venv` with pip in it when it is missing, and return its interpreter.
+ * Create `<home>/support/code-venv` with pip in it when it is missing or its Python is gone, and return its interpreter.
  * Concurrent callers share one creation.
  */
 export async function ensureCodeVenv(options: CodeVenvOptions): Promise<string> {
@@ -335,7 +335,8 @@ export async function ensureCodeVenv(options: CodeVenvOptions): Promise<string> 
   const pending = codeVenvCreations.get(venvDir)
   if (pending !== undefined) return pending
 
-  if (existsSync(ready)) return python
+  // The interpreter is a link to a Python of the machine, which may have been removed since.
+  if (existsSync(ready) && existsSync(python)) return python
 
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExec

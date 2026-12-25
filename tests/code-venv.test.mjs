@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -89,6 +89,23 @@ test('an existing environment is used as it is', async t => {
 
   assert.equal(second, first)
   assert.equal(calls.length, count)
+})
+
+test('an environment whose Python has been removed from the machine is created again', async t => {
+  const { root, home, venvDir } = await workspace(t)
+  const { exec, calls } = runner()
+  const base = join(root, 'python3.12')
+  await writeFile(base, '')
+  await mkdir(join(venvDir, 'bin'), { recursive: true })
+  await symlink(base, join(venvDir, 'bin', 'python'))
+  await writeFile(join(venvDir, '.forge-ready'), '')
+  await ensureCodeVenv({ home, exec })
+  assert.equal(created(calls).length, 0)
+
+  await rm(base)
+  const python = await ensureCodeVenv({ home, exec })
+  assert.equal(created(calls).length, 1)
+  assert.equal(existsSync(python), true)
 })
 
 test('a half-created environment without the ready mark is created again', async t => {
