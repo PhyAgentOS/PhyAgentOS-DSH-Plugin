@@ -1,6 +1,5 @@
 """Persistent Python kernel process for forge_code, driven by one JSON message per line."""
 
-import ast
 import base64
 import contextlib
 import ctypes
@@ -20,10 +19,8 @@ import types
 
 # running: a signal may interrupt the code. held: the main thread takes a lock or writes a message,
 # so an interrupt waits in pending: raised there, it would leave the lock taken or the line cut.
-# closed: the host has closed the connection.
-STATE = {'running': False, 'held': False, 'pending': False, 'closed': False}
-# The threads in which a stop of the current run has raised KeyboardInterrupt.
-STOPPED = set()
+# stopped: the host has stopped the running code. closed: the host has closed the connection.
+STATE = {'running': False, 'held': False, 'pending': False, 'stopped': False, 'closed': False}
 SEND_LOCK = threading.Lock()
 # The calls the code waits for: the thread that waits, and the queue its answer goes to. Changed with CALLS held.
 ANSWERS = {}
@@ -41,7 +38,7 @@ _CELL_FILE = re.compile(r'^<cell (\d+)>$')
 def _on_signal(number, frame):
     """The host stops code with SIGUSR1. SIGINT is an ordinary Ctrl+C, which code may catch and go on."""
     if number == signal.SIGUSR1:
-        STOPPED.add(threading.get_ident())
+        STATE['stopped'] = True
     if not STATE['running']:
         return
     STATE['pending'] = STATE['held']
@@ -131,43 +128,14 @@ def _format_error(error):
 
 def _thread_error(args):
     """Print an uncaught error of a thread as usual, except one that a stop causes."""
-    if not STOPPED:
+    if not STATE['stopped']:
         threading.__excepthook__(args)
-
-
-def _check_stop():
-    """Raise the stop again when the code has caught it.
-
-    During a cleanup it is still on its way out: as KeyboardInterrupt, or as GeneratorExit in a generator
-    that is being closed. Neither is an Exception.
-    """
-    if threading.get_ident() not in STOPPED:
-        return
-    error = sys.exc_info()[1]
-    while error is not None:
-        if not isinstance(error, Exception):
-            return
-        error = error.__context__
-    raise KeyboardInterrupt
-
-
-class _StopChecks(ast.NodeTransformer):
-    """Puts a check behind every try and with statement: code that catches a stop does not run on."""
-
-    def visit_Try(self, node):
-        self.generic_visit(node)
-        check = ast.Expr(ast.Call(ast.Name('__forge_check_stop__', ast.Load()), [], []))
-        checked = ast.Try(body=[node], handlers=[], orelse=[], finalbody=[check])
-        return ast.fix_missing_locations(ast.copy_location(checked, node))
-
-    visit_TryStar = visit_With = visit_Try
 
 
 def _execute(source):
     filename = f'<cell {_CELL}>'
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-    tree = _StopChecks().visit(ast.parse(source, filename))
-    exec(compile(tree, filename, 'exec', dont_inherit=True), NAMESPACE)
+    exec(compile(source, filename, 'exec', dont_inherit=True), NAMESPACE)
 
 
 def _end_calls():
@@ -183,7 +151,7 @@ def _end_calls():
 def _run_cell(message):
     global _CELL
     _CELL += 1
-    STOPPED.clear()
+    STATE['stopped'] = False
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGUSR1, _on_signal)
     sys.stdout = _STDOUT
@@ -197,7 +165,7 @@ def _run_cell(message):
             _execute(message['code'])
         except BaseException as exc:
             # What the code raises after a stop, the KeyboardInterrupt included, is not reported.
-            if not STOPPED:
+            if not STATE['stopped']:
                 error = exc
         _end_calls()
     except KeyboardInterrupt:
@@ -466,8 +434,6 @@ def _rpc(method, params):
         # Answers arrive in the process of the session only.
         raise RuntimeError(
             'tools cannot be called in a child process; use start() or threads to do several things at once')
-    main = threading.main_thread().ident
-    current = threading.get_ident()
     answer = queue.SimpleQueue()
     call_id = None
     try:
@@ -477,20 +443,11 @@ def _rpc(method, params):
                 raise RuntimeError('tools can only be called while code is running')
             if STATE['closed']:
                 raise RuntimeError('the host closed the connection')
-            if STOPPED and current != main:
-                # Only the cleanup of the main thread may still call tools: a thread pool would go on with its next task.
-                STOPPED.add(current)
-                raise KeyboardInterrupt
             _CALL_SEQ += 1
             call_id = _CALL_SEQ
-            ANSWERS[call_id] = (current, answer)
+            ANSWERS[call_id] = (threading.get_ident(), answer)
         _release_interrupts()
-        message = {'op': 'call', 'id': call_id, 'method': method, 'params': params}
-        if current == main:
-            message['main'] = True
-        if STOPPED:
-            message['after_stop'] = True
-        _send(message)
+        _send({'op': 'call', 'id': call_id, 'method': method, 'params': params})
         reply = answer.get()
     finally:
         _hold_interrupts()
@@ -507,7 +464,7 @@ def _rpc(method, params):
         return value
     error = reply['error']
     if error['kind'] == 'interrupted':
-        STOPPED.add(current)
+        STATE['stopped'] = True
         raise KeyboardInterrupt
     raise _error_from_reply(error)
 
@@ -928,7 +885,6 @@ NAMESPACE.update({
     'OutcomeUnknown': OutcomeUnknown,
     'ToolStopped': ToolStopped,
     'help': help,
-    '__forge_check_stop__': _check_stop,
 })
 
 signal.signal(signal.SIGINT, _on_signal)

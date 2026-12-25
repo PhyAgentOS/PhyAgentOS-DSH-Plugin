@@ -44,40 +44,6 @@ test('a time limit larger than a timer can hold is no limit', async t => {
   assert.equal(result.interrupted, undefined)
 })
 
-for (const [name, code] of [
-  ['a bare except in a loop', 'while True:\n  try:\n    time.sleep(0.01)\n  except:\n    pass'],
-  ['except BaseException and continue', 'while True:\n  try:\n    time.sleep(0.01)\n  except BaseException:\n    continue'],
-  ['a return inside except', 'def step():\n  try:\n    time.sleep(0.01)\n  except:\n    return "recovered"\nwhile True:\n  step()'],
-  ['an outer except that catches what the inner one raised', `while True:
-  try:
-    try:
-      time.sleep(0.01)
-    except KeyboardInterrupt:
-      raise RuntimeError("inner")
-  except RuntimeError:
-    pass`],
-  ['a cleanup that fails inside a retry loop', `while True:
-  try:
-    try:
-      time.sleep(0.01)
-    finally:
-      raise ValueError("cleanup failed")
-  except ValueError:
-    pass`],
-  ['a with statement that suppresses it', 'import contextlib\nwith contextlib.suppress(KeyboardInterrupt):\n  time.sleep(30)'],
-]) {
-  test(`code that swallows the stop does not run on: ${name}`, async t => {
-    const result = await stopped(t, `${code}\nprint("after")`)
-    assert.equal(result.output, '')
-    assert.ok(result.elapsedMs < 3000, `took ${result.elapsedMs} ms`)
-  })
-}
-
-test('code may catch the stop to clean up, and nothing after the try statement runs', async t => {
-  const result = await stopped(t, 'try:\n  time.sleep(30)\nexcept KeyboardInterrupt:\n  print("caught")\nprint("after")')
-  assert.equal(result.output, 'caught\n')
-})
-
 test('a cleanup that takes longer than 5 seconds runs to its end, its own try statements included', async t => {
   const result = await stopped(t, `def cleanup():
   try:

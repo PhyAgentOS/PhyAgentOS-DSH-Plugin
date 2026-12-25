@@ -529,30 +529,69 @@ time.sleep(0.1)`)
   assert.equal(finished, true)
 })
 
-test('a stop reaches the pending call, the code gets KeyboardInterrupt, and calls made afterwards still go out', async t => {
-  const seen = []
+test('after a stop no tool call of the code is sent, whether it cleans up, retries or goes on', async t => {
   const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
-  const dispatch = async (method, params, signal) => {
-    if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
-    if (method === 'tool') {
-      seen.push([params.tool, signal.aborted])
-      if (params.tool === 'manipulation.pick') return pick(method, params, signal)
-      return { ok: true, value: { done: true } }
-    }
-    throw new Error(`unexpected method ${method}`)
+  for (const code of [
+    'try:\n  arm.manipulation.pick()\nfinally:\n  print("cleanup")\n  arm.camera.look()',
+    'try:\n  arm.manipulation.pick()\nexcept KeyboardInterrupt:\n  print("cleanup")\narm.camera.look()',
+    'for attempt in range(3):\n  try:\n    arm.manipulation.pick()\n  except:\n    pass\nprint("cleanup")',
+    'h = arm.start("motion.home")\ntry:\n  time.sleep(30)\nfinally:\n  print("cleanup")\n  h.cancel()',
+  ]) {
+    const seen = []
+    const { kernel } = await startKernel(t, async (method, params, signal) => {
+      if (method === 'start') return { ok: true, value: { call: 'c1' } }
+      if (method !== 'skills' && method !== 'tools') seen.push(params.tool ?? method)
+      return pick(method, params, signal)
+    })
+    const result = await kernel.run(`${ARM}import time\n${code}`, { timeoutMs: 200 })
+    assert.equal(result.interrupted, 'timeout', code)
+    assert.equal(result.output, 'cleanup\n', code)
+    assert.deepEqual(seen, code.includes('pick') ? ['manipulation.pick'] : [], code)
+    assert.ok(result.elapsedMs < 3000, code)
   }
-  const { kernel } = await startKernel(t, dispatch)
-  const result = await kernel.run(`${ARM}try:
-  arm.manipulation.pick()
-finally:
-  arm.camera.look()`, { timeoutMs: 200 })
-  assert.equal(result.interrupted, 'timeout')
-  assert.equal(result.output, '')
-  assert.deepEqual(seen, [['manipulation.pick', false], ['camera.look', false]])
 })
 
-test('a call that reaches the host after a stop without the stop mark is not sent', async t => {
+test('a stop interrupts the code at once, and the result comes when the calls have ended', async t => {
+  let ended = false
+  const { kernel } = await startKernel(t, async (method, params, signal) => {
+    if (method !== 'tool') return { ok: true, value: SPECS }
+    await new Promise(resolve => signal.addEventListener('abort', resolve))
+    await delay(600)
+    ended = true
+    return failed('stopped', undefined, 'the action was stopped')
+  })
+  const started = Date.now()
+  const result = await kernel.run(`${ARM}import time
+started = time.monotonic()
+try:
+  arm.manipulation.pick()
+finally:
+  print(time.monotonic() - started < 0.6)`, { timeoutMs: 200 })
+  assert.equal(result.output, 'True\n')
+  assert.equal(ended, true)
+  assert.ok(Date.now() - started >= 750)
+})
+
+test('a stop reaches code that has left a call by itself and calls no tool any more', async t => {
+  const { kernel } = await startKernel(t, untilStopped(failed('stopped', undefined, 'the action was stopped')))
+  const result = await kernel.run(`${ARM}import signal, time
+def give_up(number, frame):
+  raise TimeoutError
+signal.signal(signal.SIGALRM, give_up)
+signal.setitimer(signal.ITIMER_REAL, 0.1)
+try:
+  arm.manipulation.pick()
+except TimeoutError:
+  print("gave up")
+while True:
+  time.sleep(0.01)`, { timeoutMs: 400 })
+  assert.equal(result.interrupted, 'timeout')
+  assert.equal(result.killed, undefined)
+  assert.equal(result.output, 'gave up\n')
+  assert.ok(result.elapsedMs < 3000)
+})
+
+test('a call that reaches the host after a stop is not sent, even when the code does not notice the stop', async t => {
   const h = host()
   const { kernel } = await startKernel(t, h.dispatch)
   const result = await kernel.run(`import signal, time
@@ -669,50 +708,11 @@ test('code that keeps calling tools after a stop is ended with its process', asy
   arm.manipulation.pick()
 finally:
   while True:
-    arm.camera.look()`, { timeoutMs: 200 })
-  assert.equal(result.killed, true)
-})
-
-test('a second stop cancels the call the cleanup is waiting for', async t => {
-  const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
-  const calls = []
-  const dispatch = async (method, params, signal) => {
-    if (method === 'tool') calls.push([params.tool, signal])
-    return pick(method, params, signal)
-  }
-  const { kernel } = await startKernel(t, dispatch)
-  const result = await kernel.run(`${ARM}try:
-  arm.manipulation.pick()
-finally:
-  arm.motion.home()
-  print("home")`, { timeoutMs: 200, signal: AbortSignal.timeout(700) })
-  assert.equal(result.interrupted, 'timeout')
-  assert.equal(result.killed, undefined)
-  assert.equal(result.output, '')
-  assert.deepEqual(calls.map(([tool, signal]) => [tool, signal.aborted]), [['manipulation.pick', true], ['motion.home', true]])
-  assert.ok(result.elapsedMs < 3000)
-})
-
-test('a cleanup call that fails does not let the code retry after a stop', async t => {
-  const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
-  const calls = []
-  const dispatch = async (method, params, signal) => {
-    if (method !== 'tool') return pick(method, params, signal)
-    calls.push(params.tool)
-    if (params.tool === 'manipulation.pick') return pick(method, params, signal)
-    return failed('failed', 'HOME_BLOCKED', 'cannot go home')
-  }
-  const { kernel } = await startKernel(t, dispatch)
-  const result = await kernel.run(`${ARM}for attempt in range(3):
-  try:
     try:
-      arm.manipulation.pick()
-    finally:
-      arm.motion.home()
-  except ToolError:
-    print("retry")`, { timeoutMs: 200 })
-  assert.equal(result.interrupted, 'timeout')
-  assert.deepEqual(calls, ['manipulation.pick', 'motion.home'])
+      arm.camera.look()
+    except:
+      pass`, { timeoutMs: 200 })
+  assert.equal(result.killed, true)
 })
 
 test('an error raised before the stop is still listed', async t => {
@@ -790,7 +790,7 @@ try:
   ${wait}
 finally:
   for number in range(5):
-    arm.camera.look()
+    time.sleep(0.03)
   for thread in threads:
     thread.join()
   print("cleaned up")`, { timeoutMs: 200 })
