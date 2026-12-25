@@ -154,6 +154,20 @@ export function registerCodeTool(ctx: Context, operations: ForgeOperations): () 
   }))
 }
 
+/**
+ * Cancel the calls a conversation left running when its turn is stopped after forge_code has returned; returns the
+ * disposer. A stop while the code runs reaches it through its signal.
+ */
+export function cancelCallsWithTurns(ctx: Context, operations: Pick<ForgeOperations, 'codeCancel'>): () => void {
+  interface SessionEvent {
+    readonly type: string
+    readonly data: { readonly reason?: { readonly kind: string } }
+  }
+  return ctx.on('session/event', (session: { readonly id: string }, event: SessionEvent) => {
+    if (event.type === 'turn/end' && event.data.reason?.kind === 'aborted') void operations.codeCancel(session.id)
+  })
+}
+
 /** End the Python session of a conversation when DSH disposes its agent; returns the disposer. */
 export function endSessionsWithAgents(ctx: Context, operations: Pick<ForgeOperations, 'codeDispose'>): () => void {
   return ctx.on('agent/disposed', ({ agent }: { readonly agent: { readonly id: string } }) => {

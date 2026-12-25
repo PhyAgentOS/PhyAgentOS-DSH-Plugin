@@ -11,7 +11,7 @@ import {
   resolveForgeHome,
 } from '@x-era/forge-core'
 
-import { endSessionsWithAgents } from './code.js'
+import { cancelCallsWithTurns, endSessionsWithAgents } from './code.js'
 import { DynamicToolRegistry } from './dynamic.js'
 import { DEVELOPMENT_SKILL_CONTENT, DEVELOPMENT_SKILL_DESCRIPTION, DEVELOPMENT_SKILL_NAME } from './development.js'
 import {
@@ -178,6 +178,7 @@ export function apply(ctx: Context, config: ForgeSkillConfig = {}): void {
     for (const dispose of disposeTools) dispose()
   })
   ctx.effect(() => endSessionsWithAgents(ctx, operations))
+  ctx.effect(() => cancelCallsWithTurns(ctx, operations))
 
   if (config.prompt?.usageSkill !== false) {
     const disposeUsage = ctx.skills.register({

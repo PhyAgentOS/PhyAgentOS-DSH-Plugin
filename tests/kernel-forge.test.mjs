@@ -467,6 +467,24 @@ print(results)`)
   assert.equal(maxInFlight, 3)
 })
 
+test('a tool called in a child process is an error that says what to use instead, and is not sent', async t => {
+  const h = host()
+  const { kernel } = await startKernel(t, h.dispatch)
+  const result = await kernel.run(`${ARM}import multiprocessing
+def work(side):
+  try:
+    arm.motion.move_pose(arm=side)
+  except RuntimeError as error:
+    return str(error)
+with multiprocessing.get_context("fork").Pool(2) as pool:
+  print(set(pool.map(work, ["left", "right"])))
+print(arm.camera.look())`, { timeoutMs: 5000 })
+  assert.equal(result.output, `{'tools cannot be called in a child process; use start() or threads to do several things at once'}
+{'done': True}
+`)
+  assert.deepEqual(h.toolCalls().map(call => call.tool), ['camera.look'])
+})
+
 test('a thread that keeps calling tools does not keep the code from ending', async t => {
   const { kernel } = await startKernel(t, async method => {
     if (method === 'tool') await delay(5)

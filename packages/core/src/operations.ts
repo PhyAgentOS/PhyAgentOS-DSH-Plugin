@@ -816,6 +816,12 @@ export class ForgeOperations {
     return ensureCodeVenv({ home: this.paths.home })
   }
 
+  /** Cancel the calls the code of a conversation left running in the background; its session goes on. */
+  async codeCancel(session: string): Promise<void> {
+    const state = this.codeSessions.get(session)
+    if (state !== undefined) await this.cancelStartedCalls(state, false)
+  }
+
   /** End the session of one conversation, or every session when none is named. */
   async codeDispose(session?: string): Promise<void> {
     const names = session === undefined ? [...this.codeSessions.keys()] : [session]

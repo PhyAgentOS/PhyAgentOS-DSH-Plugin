@@ -30,6 +30,7 @@ ANSWERS = {}
 CALLS = threading.Condition()
 RUNS = queue.SimpleQueue()
 _CALL_SEQ = 0
+_PID = os.getpid()
 NAMESPACE = {}
 _STDOUT = None
 _STDERR = None
@@ -461,6 +462,10 @@ def _error_from_reply(error):
 def _rpc(method, params):
     """Send a request to the host and wait for its answer. Other threads can do the same meanwhile."""
     global _CALL_SEQ
+    if os.getpid() != _PID:
+        # Answers arrive in the process of the session only.
+        raise RuntimeError(
+            'tools cannot be called in a child process; use start() or threads to do several things at once')
     main = threading.main_thread().ident
     current = threading.get_ident()
     answer = queue.SimpleQueue()

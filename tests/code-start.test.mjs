@@ -178,6 +178,26 @@ except ToolStopped:
   assert.equal(next.output, 'stopped\n')
 })
 
+test('codeCancel stops what a conversation left running in the background, and nothing of another one', async t => {
+  const { operations, gateway } = await setupCode(t, {
+    'left.move': { semantics: 'action', hang: true },
+    'right.move': { semantics: 'action', hang: true },
+  })
+  const failed = await operations.codeRun('a', `${ARM}h = arm.start("left.move")\narm.start("no.such_tool")`)
+  assert.equal(failed.ok, false)
+  await operations.codeRun('b', `${ARM}h = arm.start("right.move")`)
+  await operations.codeCancel('a')
+  await operations.codeCancel('unknown')
+  assert.deepEqual(gateway.seen.filter(request => request.endsWith('/cancel')), ['POST /invocations/inv-1/cancel'])
+  const next = await operations.codeRun('a', `try:
+  h.wait()
+except ToolStopped:
+  print("stopped")`)
+  assert.equal(next.output, 'stopped\n')
+  const other = await operations.codeRun('b', 'print(h.done())')
+  assert.equal(other.output, 'False\n')
+})
+
 test('reset and the end of a conversation cancel its running calls', async t => {
   const { operations, gateway } = await setupCode(t, {
     'base.move': { semantics: 'action', hang: true },

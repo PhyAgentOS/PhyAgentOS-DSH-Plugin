@@ -10,7 +10,7 @@ import { startKernel } from './support/kernel.mjs'
 
 register('../scripts/support/stub-loader.mjs', import.meta.url)
 const { registerForgeTools } = await import('../packages/skill/lib/tools.js')
-const { endSessionsWithAgents, formatCodeResult } = await import('../packages/skill/lib/code.js')
+const { cancelCallsWithTurns, endSessionsWithAgents, formatCodeResult } = await import('../packages/skill/lib/code.js')
 
 // The files forge_code saves stay for the model to read; here nobody does.
 after(() => rm(dirname(newCodeFile('image', 'png')), { recursive: true }))
@@ -250,6 +250,27 @@ test('finalizeContent puts text and images back when DSH aborted the call, and l
 
   await tool.execute({ code: 'y' }, { ...exec, callId: 'c2' })
   assert.equal(tool.finalizeContent({ ...exec, callId: 'c2' }, { content: [], isError: false }), undefined)
+})
+
+test('a turn that is stopped cancels the calls its conversation left running; a turn that ends by itself does not', () => {
+  const listeners = new Map()
+  const cancelled = []
+  const ctx = {
+    on: (name, listener) => {
+      listeners.set(name, listener)
+      return () => { listeners.delete(name) }
+    },
+  }
+
+  const stop = cancelCallsWithTurns(ctx, { codeCancel: async session => { cancelled.push(session) } })
+  const end = (id, reason) => listeners.get('session/event')({ id }, { type: 'turn/end', data: { turn: 1, reason } })
+  listeners.get('session/event')({ id: 's0' }, { type: 'turn/start', data: { turn: 1 } })
+  end('s1', { kind: 'completed' })
+  end('s2', { kind: 'aborted', reason: { kind: 'user' } })
+  assert.deepEqual(cancelled, ['s2'])
+
+  stop()
+  assert.equal(listeners.has('session/event'), false)
 })
 
 test('ending a conversation ends its Python session', () => {
