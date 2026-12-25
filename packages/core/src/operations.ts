@@ -864,7 +864,8 @@ export class ForgeOperations {
 
     const id = String(params['call'])
     const call = session.started.get(id)
-    if (call === undefined) throw new Error(`unknown call ${id}`)
+    // Another thread of the code has taken the result while this request was on its way.
+    if (call === undefined) return { ok: true, value: null }
     if (method === 'wait') {
       const limit = params['timeout_ms']
       if (typeof limit === 'number' && !await settlesWithin(call.ended, limit)) return { ok: true, value: { finished: false } }

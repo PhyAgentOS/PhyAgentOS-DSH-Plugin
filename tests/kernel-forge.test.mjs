@@ -434,7 +434,7 @@ print(type(caught).__name__, isinstance(caught, ToolError), caught.invocation_id
   assert.equal(retryable.output, 'False\n')
 })
 
-test('threads of the code call tools one at a time', async t => {
+test('threads of the code call tools at the same time, and each gets its own answer', async t => {
   let inFlight = 0
   let maxInFlight = 0
   let count = 0
@@ -445,26 +445,49 @@ test('threads of the code call tools one at a time', async t => {
       inFlight += 1
       maxInFlight = Math.max(maxInFlight, inFlight)
       count += 1
-      await delay(50)
+      await delay(50 * params.arguments.number)
       inFlight -= 1
-      return { ok: true, value: { done: true } }
+      return { ok: true, value: { number: params.arguments.number } }
     }
     throw new Error(`unexpected method ${method}`)
   }
   const { kernel } = await startKernel(t, dispatch)
   const result = await kernel.run(`${ARM}import threading
 results = []
-def work():
-  results.append(arm.camera.look()["done"])
-threads = [threading.Thread(target=work) for _ in range(3)]
+def work(number):
+  results.append((number, arm.camera.look(number=number)["number"]))
+threads = [threading.Thread(target=work, args=[number]) for number in (3, 1, 2)]
 for thread in threads:
   thread.start()
 for thread in threads:
   thread.join()
 print(results)`)
-  assert.equal(result.ok, true)
+  assert.equal(result.output, '[(1, 1), (2, 2), (3, 3)]\n')
   assert.equal(count, 3)
-  assert.equal(maxInFlight, 1)
+  assert.equal(maxInFlight, 3)
+})
+
+test('a thread that keeps calling tools does not keep the code from ending', async t => {
+  const { kernel } = await startKernel(t, async method => {
+    if (method === 'tool') await delay(5)
+    return { ok: true, value: method === 'tools' ? SPECS : { done: true } }
+  })
+  const result = await kernel.run(`${ARM}import threading, time
+def work():
+  try:
+    while True:
+      arm.camera.look()
+  except RuntimeError as error:
+    refused.append(str(error))
+refused = []
+threads = [threading.Thread(target=work) for _ in range(3)]
+for thread in threads:
+  thread.start()
+time.sleep(0.1)`)
+  assert.equal(result.ok, true)
+  assert.ok(result.elapsedMs < 2000)
+  const after = await kernel.run('for thread in threads:\n  thread.join()\nprint(refused)')
+  assert.equal(after.output, `${"['tools can only be called while code is running'".concat(", 'tools can only be called while code is running'".repeat(2))}]\n`)
 })
 
 test('the code is not over while a call started by one of its threads is running', async t => {
@@ -705,7 +728,7 @@ except TimeoutError:
   assert.equal(waiting.aborted, true)
 })
 
-test('after a stop, calls that other threads were waiting to make are not sent', async t => {
+test('after a stop, other threads of the code make no further calls', async t => {
   const calls = []
   const stopped = untilStopped(failed('stopped', undefined, 'the action was stopped'))
   const dispatch = (method, params, signal) => {
@@ -713,15 +736,7 @@ test('after a stop, calls that other threads were waiting to make are not sent',
     return stopped(method, params, signal)
   }
   const { kernel } = await startKernel(t, dispatch)
-  const threads = await kernel.run(`${ARM}import threading
-for side in ["left", "right"]:
-  threading.Thread(target=arm.motion.move_pose, kwargs={"arm": side, "xyz": [0, 0, 0]}).start()`, { timeoutMs: 300 })
-  assert.equal(threads.interrupted, 'timeout')
-  assert.equal(threads.output, '')
-  assert.deepEqual(calls, ['left'])
-
-  calls.length = 0
-  const pool = await kernel.run(`from concurrent.futures import ThreadPoolExecutor
+  const pool = await kernel.run(`${ARM}from concurrent.futures import ThreadPoolExecutor
 with ThreadPoolExecutor(2) as pool:
   for number in range(6):
     pool.submit(arm.motion.move_pose, arm=number, xyz=[0, 0, 0])
@@ -729,7 +744,42 @@ print("after")`, { timeoutMs: 300 })
   assert.equal(pool.interrupted, 'timeout')
   assert.equal(pool.killed, undefined)
   assert.equal(pool.output, '')
-  assert.deepEqual(calls, [0])
+  assert.deepEqual(calls, [0, 1])
+})
+
+test('a stop interrupts the main thread once, whatever its threads wait for, so that its cleanup runs to the end', async t => {
+  const pending = untilStopped(failed('stopped', undefined, 'the action was stopped'))
+  const { kernel } = await startKernel(t, async (method, params, signal) => {
+    if (method === 'start') return { ok: true, value: { call: 'c1' } }
+    if (method === 'wait') return pending('tool', params, signal)
+    if (method === 'tool' && params.tool === 'camera.look') {
+      await delay(30)
+      return { ok: true, value: {} }
+    }
+    return pending(method, params, signal)
+  })
+  await kernel.run(`${ARM}import threading, time
+def work():
+  try:
+    arm.manipulation.pick()
+  except KeyboardInterrupt:
+    pass`)
+  for (const wait of ['arm.motion.home()', 'time.sleep(30)', 'threads[0].join()', 'arm.start("motion.home").wait()']) {
+    const result = await kernel.run(`threads = [threading.Thread(target=work) for _ in range(4)]
+for thread in threads:
+  thread.start()
+try:
+  ${wait}
+finally:
+  for number in range(5):
+    arm.camera.look()
+  for thread in threads:
+    thread.join()
+  print("cleaned up")`, { timeoutMs: 200 })
+    assert.equal(result.interrupted, 'timeout', wait)
+    assert.equal(result.output, 'cleaned up\n', wait)
+    assert.ok(result.elapsedMs < 3000, wait)
+  }
 })
 
 test('waiting for a finished call again raises its error at the new place', async t => {

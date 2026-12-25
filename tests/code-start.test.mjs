@@ -65,6 +65,72 @@ stopped True Call(forge2-minimal base.move, invocation inv-1, stopped)
   assert.equal(gateway.seen.includes('POST /invocations/inv-2/stop'), true)
 })
 
+test('a call can be cancelled while another thread waits for it', async t => {
+  const { operations, gateway } = await setupCode(t, { 'base.move': { semantics: 'action', durationMs: 3000 } })
+  const result = await operations.codeRun('s', `${ARM}import threading, time
+def work():
+  try:
+    h.wait()
+  except ToolStopped as e:
+    raised.append(type(e).__name__)
+raised = []
+h = arm.start("base.move")
+thread = threading.Thread(target=work)
+thread.start()
+time.sleep(0.1)
+print(h.done(), h.cancel())
+thread.join()
+print(raised, h.done(), h.cancel())`)
+  assert.equal(result.output, "False stopped\n['ToolStopped'] True stopped\n")
+  assert.equal(gateway.seen.includes('POST /invocations/inv-1/cancel'), true)
+  assert.ok(result.elapsedMs < 2000)
+})
+
+test('threads that wait for two calls see each of them end at its own time', async t => {
+  const { operations } = await setupCode(t, {
+    'left.move': { semantics: 'action', durationMs: 900, result: ok({ arm: 'left' }) },
+    'right.move': { semantics: 'action', durationMs: 200, result: ok({ arm: 'right' }) },
+  })
+  const result = await operations.codeRun('s', `${ARM}import threading
+ended = []
+def work(tool):
+  ended.append(arm.start(tool).wait()["arm"])
+threads = [threading.Thread(target=work, args=[tool]) for tool in ("left.move", "right.move")]
+for thread in threads:
+  thread.start()
+for thread in threads:
+  thread.join()
+print(ended)`)
+  assert.equal(result.output, "['right', 'left']\n")
+  assert.ok(result.elapsedMs < 1200)
+})
+
+test('several threads can wait for the same call and ask about it while its result is being taken', async t => {
+  const { operations } = await setupCode(t, {
+    'base.move': { semantics: 'action', durationMs: 100, result: ok({ n: 1 }) },
+  })
+  const result = await operations.codeRun('s', `${ARM}import threading
+answers = set()
+def ask(question, h):
+  try:
+    answers.add(str(question(h)))
+  except Exception as error:
+    answers.add(repr(error))
+def poll(h):
+  while not h.done():
+    pass
+  return h.cancel()
+for number in range(10):
+  h = arm.start("base.move")
+  threads = [threading.Thread(target=ask, args=[question, h]) for question in (lambda h: h.wait(), poll) * 4]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join()
+print(sorted(answers))`)
+  assert.equal(result.output, `['succeeded', "{'n': 1}"]\n`)
+})
+
 test('wait(timeout) raises TimeoutError and leaves the call running', async t => {
   const { operations } = await setupCode(t, {
     'base.move': { semantics: 'action', durationMs: 500 },

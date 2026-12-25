@@ -94,6 +94,8 @@ interface CallMessage {
   readonly id: number
   readonly method: string
   readonly params: Record<string, unknown>
+  /** The main thread of the code waits for this call, not another one. */
+  readonly main?: true
   /** The code has noticed the stop: this call belongs to its cleanup. */
   readonly after_stop?: true
 }
@@ -110,6 +112,7 @@ interface KernelProcess {
 
 interface PendingCall {
   readonly id: number
+  readonly main: boolean
   readonly controller: AbortController
   readonly answer: Promise<KernelReply>
   /** The code no longer waits for this answer. */
@@ -132,6 +135,8 @@ interface ActiveRun {
   stopReason?: 'aborted' | 'timeout'
   /** A stop is on its way: the calls the code waits for are being cancelled. */
   interrupting: boolean
+  /** The main thread has learned of the stop that is on its way. A second interrupt would break off its cleanup. */
+  mainInterrupted: boolean
   killed: boolean
   settled: boolean
   timeoutTimer?: NodeJS.Timeout
@@ -324,6 +329,7 @@ export class CodeKernel {
       done: false,
       error: null,
       interrupting: false,
+      mainInterrupted: false,
       killed: false,
       settled: false,
     }
@@ -374,12 +380,14 @@ export class CodeKernel {
   private handleCall(run: ActiveRun, message: CallMessage): void {
     // Sent before the code noticed the stop: it no longer waits for this call.
     if (run.stopReason !== undefined && message.after_stop !== true) {
+      if (message.main === true) run.mainInterrupted = true
       this.reply(run.process, message.id, INTERRUPTED)
       return
     }
     const controller = new AbortController()
     const call: PendingCall = {
       id: message.id,
+      main: message.main === true,
       controller,
       answer: this.answer(message, controller.signal),
       abandoned: false,
@@ -424,14 +432,15 @@ export class CodeKernel {
     if (run.interrupting) return
     const calls = this.abandonCalls(run)
     const stopped = this.notifyStop(false)
-    if (calls.length === 0) {
-      // Not SIGINT: a shell command run with os.system() makes Python miss it.
-      run.process.child.kill('SIGUSR1')
-      return
+    run.mainInterrupted = calls.some(call => call.main)
+    if (calls.length > 0) {
+      run.interrupting = true
+      await Promise.all([stopped, ...calls.map(call => call.answer)])
+      run.interrupting = false
     }
-    run.interrupting = true
-    await Promise.all([stopped, ...calls.map(call => call.answer)])
-    run.interrupting = false
+    // The answer to a call interrupts only the thread that waits for it.
+    // Not SIGINT: a shell command run with os.system() makes Python miss it.
+    if (!run.mainInterrupted) run.process.child.kill('SIGUSR1')
     for (const call of calls) {
       run.calls.delete(call)
       this.reply(run.process, call.id, INTERRUPTED)

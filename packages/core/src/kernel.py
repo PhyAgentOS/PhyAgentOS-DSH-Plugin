@@ -10,6 +10,7 @@ import linecache
 import os
 import platform
 import pydoc
+import queue
 import re
 import signal
 import sys
@@ -19,11 +20,15 @@ import types
 
 # running: a signal may interrupt the code. held: the main thread takes a lock or writes a message,
 # so an interrupt waits in pending: raised there, it would leave the lock taken or the line cut.
-STATE = {'running': False, 'held': False, 'pending': False}
+# closed: the host has closed the connection.
+STATE = {'running': False, 'held': False, 'pending': False, 'closed': False}
 # The threads in which a stop of the current run has raised KeyboardInterrupt.
 STOPPED = set()
 SEND_LOCK = threading.Lock()
-CALL_LOCK = threading.Lock()
+# The calls the code waits for: the thread that waits, and the queue its answer goes to. Changed with CALLS held.
+ANSWERS = {}
+CALLS = threading.Condition()
+RUNS = queue.SimpleQueue()
 _CALL_SEQ = 0
 NAMESPACE = {}
 _STDOUT = None
@@ -165,10 +170,12 @@ def _execute(source):
 
 
 def _end_calls():
-    """Wait for the call another thread still makes; a stop ends that call. Afterwards no signal interrupts."""
+    """Refuse further calls and wait for those other threads still make; a stop ends them. No signal interrupts."""
+    main = threading.get_ident()
     _hold_interrupts()
-    with CALL_LOCK:
+    with CALLS:
         STATE['running'] = False
+        CALLS.wait_for(lambda: all(thread == main for thread, _ in ANSWERS.values()))
     STATE['held'] = STATE['pending'] = False
 
 
@@ -452,50 +459,52 @@ def _error_from_reply(error):
 
 
 def _rpc(method, params):
-    """Send a request to the host and wait for the answer. The calls of several threads go one at a time."""
+    """Send a request to the host and wait for its answer. Other threads can do the same meanwhile."""
     global _CALL_SEQ
     main = threading.main_thread().ident
     current = threading.get_ident()
-    _hold_interrupts()
-    CALL_LOCK.acquire()
+    answer = queue.SimpleQueue()
+    call_id = None
     try:
+        _hold_interrupts()
+        with CALLS:
+            if not STATE['running']:
+                raise RuntimeError('tools can only be called while code is running')
+            if STATE['closed']:
+                raise RuntimeError('the host closed the connection')
+            if STOPPED and current != main:
+                # Only the cleanup of the main thread may still call tools: a thread pool would go on with its next task.
+                STOPPED.add(current)
+                raise KeyboardInterrupt
+            _CALL_SEQ += 1
+            call_id = _CALL_SEQ
+            ANSWERS[call_id] = (current, answer)
         _release_interrupts()
-        if not STATE['running']:
-            raise RuntimeError('tools can only be called while code is running')
-        if STOPPED and current != main:
-            # Only the cleanup of the main thread may still call tools: a thread pool would go on with its next task.
-            STOPPED.add(current)
-            raise KeyboardInterrupt
-        _CALL_SEQ += 1
-        call_id = _CALL_SEQ
         message = {'op': 'call', 'id': call_id, 'method': method, 'params': params}
+        if current == main:
+            message['main'] = True
         if STOPPED:
             message['after_stop'] = True
         _send(message)
-        while True:
-            line = RX.readline()
-            if not line:
-                raise RuntimeError('the host closed the connection')
-            try:
-                reply = json.loads(line)
-            except ValueError:
-                continue
-            if reply.get('op') == 'reply' and reply.get('id') == call_id:
-                break
-        if reply['ok']:
-            value = reply.get('value')
-            if method == 'tool':
-                value = _images_from_value(value, f'{params["skill"]} {params["tool"]}')
-            return value
-        error = reply['error']
-        if error['kind'] == 'interrupted':
-            if current != main and main not in STOPPED:
-                signal.pthread_kill(main, signal.SIGUSR1)
-            STOPPED.add(current)
-            raise KeyboardInterrupt
-        raise _error_from_reply(error)
+        reply = answer.get()
     finally:
-        CALL_LOCK.release()
+        _hold_interrupts()
+        with CALLS:
+            ANSWERS.pop(call_id, None)
+            CALLS.notify_all()
+        _release_interrupts()
+    if reply is None:
+        raise RuntimeError('the host closed the connection')
+    if reply['ok']:
+        value = reply.get('value')
+        if method == 'tool':
+            value = _images_from_value(value, f'{params["skill"]} {params["tool"]}')
+        return value
+    error = reply['error']
+    if error['kind'] == 'interrupted':
+        STOPPED.add(current)
+        raise KeyboardInterrupt
+    raise _error_from_reply(error)
 
 
 def _encode_value(value):
@@ -759,22 +768,24 @@ class Call:
                 self._error = error
                 self._status = error._status
             else:
-                if not reply['finished']:
-                    raise TimeoutError(f'{self.skill} {self.tool} has not finished after {timeout} s')
-                self._result = _images_from_value(reply['outputs'], f'{self.skill} {self.tool}')
-                self._status = 'succeeded'
+                # Without an answer another thread has taken the result: it is in this object already.
+                if reply is not None:
+                    if not reply['finished']:
+                        raise TimeoutError(f'{self.skill} {self.tool} has not finished after {timeout} s')
+                    self._result = _images_from_value(reply['outputs'], f'{self.skill} {self.tool}')
+                    self._status = 'succeeded'
             _rpc('release', {'call': self._call})
         if self._error is not None:
             raise self._error.with_traceback(None)
         return self._result
 
     def cancel(self):
-        if self._status != 'running':
-            return self._status
-        return _rpc('cancel', {'call': self._call})['status']
+        reply = _rpc('cancel', {'call': self._call}) if self._status == 'running' else None
+        return self._status if reply is None else reply['status']
 
     def done(self):
-        return self._status != 'running' or _rpc('poll', {'call': self._call})['done']
+        reply = _rpc('poll', {'call': self._call}) if self._status == 'running' else None
+        return reply is None or reply['done']
 
     def __repr__(self):
         invocation = f', invocation {self.invocation_id}' if self.invocation_id is not None else ''
@@ -866,14 +877,31 @@ def help(x):
         print(pydoc.render_doc(x, renderer=pydoc.plaintext))
 
 
-def _main():
+def _read_host():
+    """Hand each answer to the thread that waits for it, and the code to run to the main thread."""
     for line in RX:
         try:
             message = json.loads(line)
         except ValueError:
             continue
         if message.get('op') == 'exec':
-            _run_cell(message)
+            RUNS.put(message)
+        elif message.get('op') == 'reply':
+            # Nobody waits any more when a stop came first.
+            waiting = ANSWERS.get(message['id'])
+            if waiting is not None:
+                waiting[1].put(message)
+    with CALLS:
+        STATE['closed'] = True
+        for _, answer in ANSWERS.values():
+            answer.put(None)
+    RUNS.put(None)
+
+
+def _main():
+    threading.Thread(target=_read_host, daemon=True).start()
+    while (message := RUNS.get()) is not None:
+        _run_cell(message)
 
 
 RX = os.fdopen(3, 'r', encoding='utf-8', newline='\n')
