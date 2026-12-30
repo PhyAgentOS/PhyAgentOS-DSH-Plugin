@@ -44,7 +44,7 @@ test('a time limit larger than a timer can hold is no limit', async t => {
   assert.equal(result.interrupted, undefined)
 })
 
-test('a cleanup that takes longer than 5 seconds runs to its end, its own try statements included', async t => {
+test('a stop skips cleanup blocks and their nested handlers', async t => {
   const result = await stopped(t, `def cleanup():
   try:
     raise ValueError("one step failed")
@@ -58,7 +58,20 @@ try:
 finally:
   cleanup()
 print("after")`)
-  assert.equal(result.output, 'handled\ncleaned up\n')
+  assert.equal(result.output, '')
+})
+
+test('a stop closes with-managed files and releases their locks', async t => {
+  const { kernel } = await startKernel(t)
+  const stopped = await kernel.run(`import fcntl, time
+with open("stop-lock", "w") as held:
+  fcntl.flock(held, fcntl.LOCK_EX)
+  time.sleep(30)`, { timeoutMs: 200 })
+  assert.equal(stopped.interrupted, 'timeout')
+  const next = await kernel.run(`with open("stop-lock", "a") as again:
+  fcntl.flock(again, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  print(held.closed, "released")`)
+  assert.equal(next.output, 'True released\n')
 })
 
 test('an error raised after the stop is not listed', async t => {
@@ -79,7 +92,8 @@ test('the cleanup of a generator that the stop closes runs to its end and leaves
     print("closed")
 for frame in frames():
   time.sleep(30)`)
-  assert.equal(result.output, 'closing\nclosed\n')
+  assert.equal(result.output.includes('closing'), false)
+  assert.equal(result.output.includes('closed'), false)
 })
 
 test('a second stop also ends the cleanup', async t => {
@@ -93,7 +107,7 @@ finally:
   print("cleaned up")`, { timeoutMs: 200, signal: AbortSignal.timeout(800) })
   assert.equal(result.interrupted, 'timeout')
   assert.equal(result.killed, undefined)
-  assert.equal(result.output, 'cleaning\n')
+  assert.equal(result.output, '')
   assert.ok(result.elapsedMs < 3000, `took ${result.elapsedMs} ms`)
 })
 
@@ -104,9 +118,9 @@ test('a stop reaches code that runs a shell command or gave Ctrl+C back to the s
   assert.equal(handler.output, '')
 })
 
-test('code that has not stopped 60 seconds after the stop is ended with its process, and the next run works', async t => {
+test('code that has not stopped 5 seconds after the stop is ended with its process, and the next run works', async t => {
   const { kernel } = await startKernel(t)
-  assert.equal(kernel.killAfterMs, 60000)
+  assert.equal(kernel.killAfterMs, 5000)
   kernel.killAfterMs = 500
   const stuck = await kernel.run('print("computing")\nsum(range(10**12))', { timeoutMs: 200 })
   assert.equal(stuck.ok, false)
@@ -120,5 +134,5 @@ test('code that has not stopped 60 seconds after the stop is ended with its proc
   assert.equal(next.crashedEarlier, undefined)
 
   const endless = await kernel.run('import time\ntry:\n  time.sleep(30)\nfinally:\n  while True: time.sleep(0.1)', { timeoutMs: 200 })
-  assert.equal(endless.killed, true)
+  assert.equal(endless.killed, undefined)
 })

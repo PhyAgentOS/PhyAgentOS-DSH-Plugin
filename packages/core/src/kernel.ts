@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
+import { constants as osConstants } from 'node:os'
+import { dirname } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
@@ -42,7 +44,7 @@ export type KernelDispatch = (method: string, params: Record<string, unknown>, s
 /** How a code kernel starts and talks to its Python session. */
 export interface CodeKernelOptions {
   /** Interpreter path, or a function that resolves it when a process starts. */
-  readonly python: string | (() => Promise<string>)
+  readonly python: string | ((workspaceRoot: string, confine?: ConfineCommandFactory, retryEnv?: NodeJS.ProcessEnv) => Promise<string | CodeInterpreter>)
   /** Working directory of the process when a run names none; created when missing. */
   readonly cwd: string
   /** Answers the requests of the running code: tool calls, tool listings and started calls. */
@@ -54,14 +56,39 @@ export interface CodeKernelOptions {
   readonly onStop?: (ended: boolean) => Promise<void>
 }
 
+/** Interpreter selected for one kernel start, with an optional environment preparation warning. */
+export interface CodeInterpreter {
+  readonly path: string
+  readonly warning?: string
+}
+
+/** Process argv returned by the DSH sandbox provider. */
+export interface ConfinedCommand {
+  readonly argv: readonly string[]
+  readonly denialSignatures?: readonly string[]
+}
+
+/** Wrap a command under the current policy, or under workspace-write for environment preparation. */
+export type ConfineCommandFactory = (
+  argv: readonly string[],
+  signal?: AbortSignal,
+  mode?: 'workspace-write',
+) => Promise<ConfinedCommand>
+
 /** Options for one run of code. */
 export interface KernelRunOptions {
   /** Start a new process first; all variables are gone. */
   readonly reset?: boolean
   readonly timeoutMs?: number
   readonly signal?: AbortSignal
-  /** Working directory, used when this run has to start the process; a process that runs already stays where it is. */
+  /** Working directory for this queued run; a changed directory restarts the session when the run reaches the front. */
   readonly cwd?: string
+  /** Policy identity used by the host to restart a session when it changes. */
+  readonly sandbox?: {
+    readonly mode: string
+    readonly workspaceRoot: string
+    readonly confine?: (argv: readonly string[], signal?: AbortSignal) => Promise<ConfinedCommand>
+  }
 }
 
 /** What one run of code produced. */
@@ -78,6 +105,10 @@ export interface KernelRunResult extends RunText {
   readonly killed?: true
   /** How the previous process ended after its last run. Told once; the variables are gone. */
   readonly crashedEarlier?: string
+  /** Why the persistent session was restarted before this run. */
+  readonly sessionRestarted?: string
+  readonly environmentWarning?: string
+  readonly sandboxDenialSignatures?: readonly string[]
   readonly elapsedMs: number
 }
 
@@ -104,6 +135,8 @@ interface KernelProcess {
   readonly exited: Promise<void>
   /** The process has exited and all of its output has been read. */
   readonly closed: Promise<void>
+  readonly denialSignatures: readonly string[]
+  environmentWarning?: string
 }
 
 interface PendingCall {
@@ -168,8 +201,11 @@ function onLines(stream: Readable, handle: (line: Buffer) => void): void {
 /** One persistent Python process. Runs are queued and executed one at a time. */
 export class CodeKernel {
   private readonly options: CodeKernelOptions
+  private currentCwd: string
+  private currentSandboxKey = ''
+  private currentConfine: ConfineCommandFactory | undefined
   /** How long code may take to end after a stop before its process is killed. */
-  private readonly killAfterMs = 60000
+  private readonly killAfterMs = 5000
   /** Aborted when the session ends. */
   private readonly disposal = new AbortController()
   private queue: Promise<void> = Promise.resolve()
@@ -184,6 +220,8 @@ export class CodeKernel {
 
   constructor(options: CodeKernelOptions) {
     this.options = options
+    this.currentCwd = options.cwd
+    this.currentConfine = undefined
   }
 
   /** Run code in the session, after the code it was given before. */
@@ -202,6 +240,13 @@ export class CodeKernel {
     await this.stopping
   }
 
+  /** Mark threads left by a completed run as unable to call tools in later runs. */
+  stopBackground(): void {
+    if (this.proc === null) return
+    this.proc.input.write(`${JSON.stringify({ op: 'stop' })}\n`)
+    void this.notifyStop(false)
+  }
+
   private async execute(code: string, options: KernelRunOptions): Promise<KernelRunResult> {
     const signal = options.signal === undefined
       ? this.disposal.signal
@@ -212,40 +257,71 @@ export class CodeKernel {
       if (this.proc !== null) await this.endProcess(this.proc)
       this.crashedEarlier = undefined
     }
+    const cwd = options.cwd ?? this.options.cwd
+    const sandbox = options.sandbox
+    const sandboxKey = sandbox === undefined ? '' : `${sandbox.mode}:${sandbox.workspaceRoot}`
+    let restarted: string | undefined
+    if (this.proc !== null && (this.currentCwd !== cwd || this.currentSandboxKey !== sandboxKey)) {
+      restarted = this.currentCwd !== cwd
+        ? `Python session restarted: the working directory is now ${cwd}. All variables are gone.`
+        : `Python session restarted: the permission mode is now ${sandbox?.mode ?? 'read-only'}. All variables are gone.`
+      await this.endProcess(this.proc)
+    }
+    this.currentCwd = cwd
+    this.currentSandboxKey = sandboxKey
+    this.currentConfine = sandbox?.confine
     let proc = this.proc
     if (proc === null) {
       await this.stopping
-      const python = await this.findPython(signal)
+      const python = await this.findPython(signal, sandbox?.workspaceRoot ?? cwd)
       if (python === undefined) return notRun
-      proc = await this.startProcess(python, options.cwd ?? this.options.cwd)
+      const interpreter = typeof python === 'string' ? { path: python } : python
+      proc = await this.startProcess(interpreter, cwd)
       this.proc = proc
     }
     if (signal.aborted) return notRun
-    const earlier = this.crashedEarlier === undefined ? {} : { crashedEarlier: this.crashedEarlier }
+    const earlier = {
+      ...(this.crashedEarlier === undefined ? {} : { crashedEarlier: this.crashedEarlier }),
+      ...(restarted === undefined ? {} : { sessionRestarted: restarted }),
+    }
     this.crashedEarlier = undefined
-    if (code.trim() === '') return { ok: true, output: '', images: [], ...earlier, elapsedMs: 0 }
+    if (code.trim() === '') {
+      const environmentWarning = proc.environmentWarning
+      proc.environmentWarning = undefined
+      return {
+        ok: true,
+        output: '',
+        images: [],
+        ...(environmentWarning === undefined ? {} : { environmentWarning }),
+        ...(proc.denialSignatures.length === 0 ? {} : { sandboxDenialSignatures: proc.denialSignatures }),
+        ...earlier,
+        elapsedMs: 0,
+      }
+    }
     return { ...await this.runCode(proc, code, signal, options.timeoutMs), ...earlier }
   }
 
   /** The interpreter, or undefined when the run is stopped first: its environment can take minutes to create. */
-  private async findPython(signal: AbortSignal): Promise<string | undefined> {
+  private async findPython(signal: AbortSignal, workspaceRoot: string): Promise<string | CodeInterpreter | undefined> {
     const { python } = this.options
     if (typeof python === 'string') return python
     let stop!: () => void
     const stopped = new Promise<undefined>(resolve => { stop = () => resolve(undefined) })
     signal.addEventListener('abort', stop)
     try {
-      return await Promise.race([python(), stopped])
+      return await Promise.race([python(workspaceRoot, this.currentConfine, sanitizedHostEnvironment()), stopped])
     } finally {
       signal.removeEventListener('abort', stop)
     }
   }
 
-  private async startProcess(python: string, cwd: string): Promise<KernelProcess> {
+  private async startProcess(interpreter: CodeInterpreter, cwd: string): Promise<KernelProcess> {
     await mkdir(cwd, { recursive: true })
-    const child = spawn(python, ['-u', KERNEL_SCRIPT], {
+    const argv = [interpreter.path, '-u', KERNEL_SCRIPT]
+    const confined = this.currentConfine === undefined ? { argv } : await this.currentConfine(argv)
+    const child = spawn(confined.argv[0]!, confined.argv.slice(1), {
       cwd,
-      env: process.env,
+      env: sanitizedEnvironment(interpreter.path),
       stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     })
     const [, output, errors, input, messages] = child.stdio as unknown as [null, Readable, Readable, Writable, Readable]
@@ -255,6 +331,8 @@ export class CodeKernel {
       child,
       input,
       marker: randomBytes(16).toString('hex'),
+      denialSignatures: confined.denialSignatures ?? [],
+      ...(interpreter.warning === undefined ? {} : { environmentWarning: interpreter.warning }),
       exited: new Promise(resolve => { child.once('exit', () => resolve()) }),
       closed: new Promise(resolve => { child.once('close', () => resolve()) }),
     }
@@ -273,8 +351,9 @@ export class CodeKernel {
       else this.handleMessage(proc, message)
     })
     child.on('error', error => ready.reject(error))
+    const confinedBySandbox = this.currentConfine !== undefined
     child.on('exit', (code, signal) => {
-      const reason = signal ?? `exit code ${code}`
+      const reason = signal ?? (confinedBySandbox ? signalNameFromExit(code) : undefined) ?? `exit code ${code}`
       ready.reject(new Error(reason))
       const drain = setTimeout(() => {
         for (const stream of [output, errors, input, messages]) stream.destroy()
@@ -418,10 +497,9 @@ export class CodeKernel {
   private interrupt(run: ActiveRun): void {
     const calls = this.abandonCalls(run)
     void this.notifyStop(false)
-    // Not SIGINT: a shell command run with os.system() makes Python miss it.
-    run.process.child.kill('SIGUSR1')
-    // The signal interrupts the main thread only, the answer the thread that waits for it. The signal goes first:
-    // a main thread that got the answer first would be interrupted twice.
+    // The kernel forwards this through its control pipe so a sandbox wrapper does not receive the signal.
+    run.process.input.write(`${JSON.stringify({ op: 'stop' })}\n`)
+    // The stop message must reach the kernel before abandoned call replies, or the main thread can be interrupted twice.
     for (const call of calls) this.reply(run.process, call.id, INTERRUPTED)
   }
 
@@ -459,11 +537,15 @@ export class CodeKernel {
     const text = run.output.close(run.error)
     await Promise.all(this.abandonCalls(run).map(call => call.answer))
     await this.stopping
+    const environmentWarning = run.process.environmentWarning
+    run.process.environmentWarning = undefined
     run.resolve({
       ok: run.done && run.error === null && run.stopReason === undefined,
       ...text,
       images: run.images,
       ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
+      ...(environmentWarning === undefined ? {} : { environmentWarning }),
+      ...(run.process.denialSignatures.length === 0 ? {} : { sandboxDenialSignatures: run.process.denialSignatures }),
       ...end,
       elapsedMs,
     })
@@ -496,4 +578,26 @@ export class CodeKernel {
     }
     await this.stopping
   }
+}
+
+function sanitizedEnvironment(python: string): NodeJS.ProcessEnv {
+  const env = sanitizedHostEnvironment()
+  env['VIRTUAL_ENV'] = dirname(dirname(python))
+  env['UV_NO_CACHE'] = '1'
+  env['UV_LINK_MODE'] = 'copy'
+  return env
+}
+
+function sanitizedHostEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [key, value] of Object.entries(process.env)) {
+    if (/(KEY|PASSWORD|SECRET|TOKEN)/i.test(key) || key.toUpperCase().startsWith('DSH_')) continue
+    if (value !== undefined) env[key] = value
+  }
+  return env
+}
+
+function signalNameFromExit(code: number | null): string | undefined {
+  if (code === null || code < 128) return undefined
+  return Object.entries(osConstants.signals).find(([, number]) => number === code - 128)?.[0]
 }

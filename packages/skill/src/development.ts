@@ -238,7 +238,9 @@ sit in the same object.
 forge_code: the model's Python calls these same tools. A failure at the protocol level (a ToolError with code
 and retryable) raises in the code; a status written into outputs is returned to the code as data. A tool that
 takes an image receives the same object shape it would return. A tool message is limited to 1 MiB by default,
-so write large data such as point clouds to a file and return its path.
+so write large data such as point clouds to a file under the workspace and return its path. Do not put large data in \`/tmp\`.
+forge_code runs in the DSH file sandbox. Read-only code cannot write files, workspace-write code is limited to the
+conversation workspace and DSH temporary directory, and a wider permission request requires user approval.
 
 ## 6. Runtime startup order (this forge)
 

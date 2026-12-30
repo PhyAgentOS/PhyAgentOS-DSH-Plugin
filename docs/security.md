@@ -22,7 +22,7 @@ forge 会下载并执行第三方制品，信任模型必须显式：
 - 只启动 manifest 声明的 dataflow；`start.sh` 钩子当前未实现（M2 显式不做）。
 - 运行时环境变量来自 `profile.environment` 与宿主环境；日志与事件不含凭据。
 - 物理动作：`forge_tool_call` 可能让真机运动。工具描述已声明；超时/未知结果禁止自动重试。
-- `forge_code` 在宿主上以当前用户的权限执行模型写的 Python，可以安装第三方库；没有沙箱，也不做安全检查，模型代码可以接住任何工具异常、继续发调用；它通过 Gateway 调用的工具可能让真机运动。
+- `forge_code` 在 DSH 当前文件沙箱中执行模型写的 Python。读文件和联网不受限制，家目录里的密钥也可读到；`read-only` 不能写文件，`workspace-write` 只允许工作目录和 DSH 临时目录，`danger-full-access` 不使用沙箱。模型可以安装第三方库，也可以通过 Gateway 调用可能让真机运动的工具。
 
 ## 4. 配置台
 

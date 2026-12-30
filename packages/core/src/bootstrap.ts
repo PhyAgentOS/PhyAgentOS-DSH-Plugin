@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, copyFile, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
@@ -13,6 +13,7 @@ import {
 } from './environment.js'
 import { expandHome, forgePaths } from './paths.js'
 import { DshProfileStore, type ForgeRowConfig } from './settings.js'
+import type { ConfineCommandFactory } from './kernel.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -102,12 +103,22 @@ export interface BootstrapResult {
 
 /** Options for ensuring the shared Python virtual environment used by `forge_code`. */
 export interface CodeVenvOptions {
-  /** Forge data root under which `<home>/support/code-venv` is created. */
-  readonly home: string
+  /** Workspace root whose `.forge-code/venv` stores this environment. */
+  readonly workspaceRoot: string
   /** Environment for probes and installer commands (defaults to `process.env`). */
   readonly env?: NodeJS.ProcessEnv
+  /** Environment of a retry, which runs an interpreter the model can modify: without host secrets (defaults to `env`). */
+  readonly retryEnv?: NodeJS.ProcessEnv
   /** Injectable command runner used for probing and creating the environment. */
   readonly exec?: BootstrapExec
+  /** Wrap a retry of the model-modified environment under workspace-write. */
+  readonly confine?: ConfineCommandFactory
+}
+
+/** The interpreter and any one-time preparation warning for a kernel start. */
+export interface CodeVenvResult {
+  readonly python: string
+  readonly warning?: string
 }
 
 interface ParsedVersion {
@@ -127,7 +138,7 @@ interface InstallerTool {
   readonly detail: string
 }
 
-const codeVenvCreations = new Map<string, Promise<string>>()
+const codeVenvCreations = new Map<string, Promise<CodeVenvResult>>()
 
 /**
  * Deterministically prepare a machine's Forge base runtime environment under `<home>`.
@@ -324,28 +335,82 @@ export async function bootstrapEnvironment(options: BootstrapOptions): Promise<B
 }
 
 /**
- * Create `<home>/support/code-venv` with pip in it when it is missing or its Python is gone, and return its interpreter.
+ * Create the workspace virtual environment when it is missing or its Python is gone, and return its interpreter.
  * Concurrent callers share one creation.
  */
-export async function ensureCodeVenv(options: CodeVenvOptions): Promise<string> {
-  const venvDir = join(options.home, 'support', 'code-venv')
+export async function ensureCodeVenv(options: CodeVenvOptions): Promise<CodeVenvResult> {
+  const venvDir = join(options.workspaceRoot, '.forge-code', 'venv')
   const python = join(venvDir, 'bin', 'python')
   const ready = join(venvDir, '.forge-ready')
+
+  const codeDirectory = join(options.workspaceRoot, '.forge-code')
+  const codeDirectoryInfo = await lstat(codeDirectory).catch(() => undefined)
+  if (codeDirectoryInfo?.isSymbolicLink()) {
+    throw new ForgeError('FORGE_CODE_ENV_MISSING', `${codeDirectory} must not be a symbolic link`)
+  }
 
   const pending = codeVenvCreations.get(venvDir)
   if (pending !== undefined) return pending
 
-  // The interpreter is a link to a Python of the machine, which may have been removed since.
-  if (existsSync(ready) && existsSync(python)) return python
-
   const env = options.env ?? process.env
   const exec = options.exec ?? defaultExec
+  // The interpreter is a link to a Python of the machine, which may have been removed since.
+  if (existsSync(ready) && existsSync(python)) {
+    const preparation = prepareLibraries(venvDir, python, options.retryEnv ?? env, exec, options.confine, true)
+    codeVenvCreations.set(venvDir, preparation)
+    try {
+      return await preparation
+    } finally {
+      codeVenvCreations.delete(venvDir)
+    }
+  }
+
   const creation = createCodeVenv(venvDir, python, ready, env, exec)
   codeVenvCreations.set(venvDir, creation)
   try {
     return await creation
   } finally {
     codeVenvCreations.delete(venvDir)
+  }
+}
+
+async function prepareLibraries(
+  venvDir: string,
+  python: string,
+  env: NodeJS.ProcessEnv,
+  exec: BootstrapExec,
+  confine: ConfineCommandFactory | undefined,
+  runtimeEnvironment: boolean,
+): Promise<CodeVenvResult> {
+  const marker = join(venvDir, '.forge-libraries-ready')
+  if (existsSync(marker)) return { python }
+  try {
+    const uv = await detectUv(env, exec)
+    const command = uv === undefined
+      ? { file: python, args: ['-m', 'pip', 'install', 'numpy', 'Pillow'] }
+      : { file: uv.command ?? 'uv', args: ['pip', 'install', '--python', python, 'numpy', 'Pillow'] }
+    const commandEnv = !runtimeEnvironment
+      ? { ...env, UV_LINK_MODE: 'copy' }
+      : { ...env, VIRTUAL_ENV: venvDir, UV_NO_CACHE: '1', UV_LINK_MODE: 'copy' }
+    const wrapped = confine === undefined
+      ? { argv: [command.file, ...command.args] }
+      : await confine([command.file, ...command.args], undefined, 'workspace-write')
+    await exec(wrapped.argv[0]!, wrapped.argv.slice(1), {
+      timeoutMs: 300000,
+      env: commandEnv,
+    })
+    await writeIfMissing(marker)
+    return { python }
+  } catch (error) {
+    return { python, warning: `numpy and Pillow could not be installed: ${failureLine(error)}` }
+  }
+}
+
+async function writeIfMissing(path: string, content = ''): Promise<void> {
+  try {
+    await writeFile(path, content, { flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
 }
 
@@ -560,14 +625,13 @@ async function createCodeVenv(
   ready: string,
   env: NodeJS.ProcessEnv,
   exec: BootstrapExec,
-): Promise<string> {
-  if (existsSync(venvDir)) await rm(venvDir, { recursive: true, force: true })
-
+): Promise<CodeVenvResult> {
   const failures: string[] = []
   const attempt = async (command: readonly [string, string[]]): Promise<boolean> => {
     try {
       await exec(command[0], command[1], { timeoutMs: 180000, env })
-      await writeFile(ready, '')
+      await writeIfMissing(join(venvDir, '..', '.gitignore'), '*')
+      await writeIfMissing(ready)
       return true
     } catch (error) {
       failures.push(`${formatCommand(command)}: ${failureLine(error)}`)
@@ -576,9 +640,10 @@ async function createCodeVenv(
     }
   }
 
+  if (existsSync(venvDir)) await rm(venvDir, { recursive: true, force: true })
   const uv = await detectUv(env, exec)
   if (uv !== undefined && await attempt([uv.command ?? 'uv', ['venv', '--python', '3.12', '--seed', venvDir]])) {
-    return python
+    return prepareLibraries(venvDir, python, env, exec, undefined, false)
   }
 
   const pythonTool = await detectPython(undefined, env, exec, { major: 3, minor: 10 })
@@ -587,7 +652,7 @@ async function createCodeVenv(
     && pythonTool.command !== undefined
     && await attempt([pythonTool.command, ['-m', 'venv', venvDir]])
   ) {
-    return python
+    return prepareLibraries(venvDir, python, env, exec, undefined, false)
   }
 
   if (failures.length > 0) {

@@ -1,5 +1,6 @@
 """Persistent Python kernel process for forge_code, driven by one JSON message per line."""
 
+import ast
 import base64
 import contextlib
 import ctypes
@@ -14,13 +15,14 @@ import re
 import signal
 import sys
 import threading
+import time
 import traceback
 import types
 
 # running: a signal may interrupt the code. held: the main thread takes a lock or writes a message,
 # so an interrupt waits in pending: raised there, it would leave the lock taken or the line cut.
 # stopped: the host has stopped the running code. closed: the host has closed the connection.
-STATE = {'running': False, 'held': False, 'pending': False, 'stopped': False, 'closed': False}
+STATE = {'running': False, 'held': False, 'pending': False, 'stopped': False, 'closed': False, 'stops': 0}
 SEND_LOCK = threading.Lock()
 # The calls the code waits for: the thread that waits, and the queue its answer goes to. Changed with CALLS held.
 ANSWERS = {}
@@ -128,14 +130,70 @@ def _format_error(error):
 
 def _thread_error(args):
     """Print an uncaught error of a thread, except one that a stop causes. As usual, sys.exit() only ends the thread."""
-    if not STATE['stopped'] and args.exc_type is not SystemExit:
+    thread = getattr(args, 'thread', None)
+    old_stop = thread is not None and getattr(thread, '_forge_stops', 0) != STATE['stops']
+    if not STATE['stopped'] and not old_stop and args.exc_type is not SystemExit:
         sys.stderr.write(f'Exception in thread {args.thread.name}:\n{_format_error(args.exc_value)}\n')
+
+
+def _stops_seen():
+    """Return the stop generation inherited by the current thread."""
+    return getattr(threading.current_thread(), '_forge_stops', 0)
+
+
+_start_thread = threading.Thread.start
+
+
+def _start(self):
+    self._forge_stops = _stops_seen()
+    _start_thread(self)
+
+
+threading.Thread.start = _start
+
+
+def _runs_code(frame):
+    while frame is not None and not _CELL_FILE.match(frame.f_code.co_filename):
+        frame = frame.f_back
+    return frame is not None
+
+
+def _interrupt_threads():
+    """Interrupt older model threads while they are executing Python code."""
+    busy = True
+    while busy:
+        busy = False
+        frames = sys._current_frames()
+        for thread in threading.enumerate():
+            frame = frames.get(thread.ident)
+            if thread is threading.main_thread() or getattr(thread, '_forge_stops', 0) == STATE['stops'] or not _runs_code(frame):
+                continue
+            busy = True
+            if frame.f_code.co_filename != __file__:
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+        time.sleep(0.05)
+
+
+def _check_stop():
+    if _stops_seen() != STATE['stops']:
+        raise KeyboardInterrupt
+
+
+def _stoppable(source, filename):
+    """Insert stop checks so cleanup blocks cannot run after a host stop."""
+    tree = ast.parse(source, filename)
+    for node in ast.walk(tree):
+        for block in (getattr(node, 'finalbody', None), node.body if isinstance(node, ast.ExceptHandler) else None):
+            if block:
+                call = ast.Expr(ast.Call(ast.Name('__check_stop__', ast.Load()), [], []))
+                block.insert(0, ast.fix_missing_locations(ast.copy_location(call, block[0])))
+    return tree
 
 
 def _execute(source):
     filename = f'<cell {_CELL}>'
     linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-    exec(compile(source, filename, 'exec', dont_inherit=True), NAMESPACE)
+    exec(compile(_stoppable(source, filename), filename, 'exec', dont_inherit=True), NAMESPACE)
 
 
 def _end_calls():
@@ -151,6 +209,7 @@ def _end_calls():
 def _run_cell(message):
     global _CELL
     _CELL += 1
+    threading.main_thread()._forge_stops = STATE['stops']
     STATE['stopped'] = False
     signal.signal(signal.SIGINT, _on_signal)
     signal.signal(signal.SIGUSR1, _on_signal)
@@ -434,6 +493,8 @@ def _rpc(method, params):
         # Answers arrive in the process of the session only.
         raise RuntimeError(
             'tools cannot be called in a child process; use start() or threads to do several things at once')
+    if _stops_seen() != STATE['stops'] and threading.current_thread() is not threading.main_thread():
+        raise RuntimeError('this thread was started before the code was stopped and cannot call tools; start a new thread or pool')
     answer = queue.SimpleQueue()
     call_id = None
     try:
@@ -848,6 +909,10 @@ def _read_host():
             continue
         if message.get('op') == 'exec':
             RUNS.put(message)
+        elif message.get('op') == 'stop':
+            STATE['stops'] += 1
+            _start_thread(threading.Thread(target=_interrupt_threads, daemon=True))
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGUSR1)
         elif message.get('op') == 'reply':
             # Nobody waits any more when a stop came first.
             waiting = ANSWERS.get(message['id'])
@@ -887,6 +952,7 @@ NAMESPACE.update({
     'OutcomeUnknown': OutcomeUnknown,
     'ToolStopped': ToolStopped,
     'help': help,
+    '__check_stop__': _check_stop,
 })
 
 signal.signal(signal.SIGINT, _on_signal)

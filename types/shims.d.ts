@@ -45,6 +45,24 @@ declare module '@deepseek-ai/cordis' {
       /** The directory the conversation of `agent` works in. */
       ensure(agent: { id: string }, signal: AbortSignal): Promise<string>
     }
+    /** The file-sandbox policy service, when the DSH sandbox policy plugin is mounted. */
+    readonly sandboxPolicy?: {
+      resolve(request?: { readonly session?: unknown }): {
+        readonly mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+        readonly workspaceRoot: string
+      }
+    }
+    /** The process sandbox provider, when the DSH sandbox plugin is mounted. */
+    readonly sandbox?: {
+      confine(
+        argv: readonly string[],
+        policy: {
+          readonly mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+          readonly workspaceRoot: string
+        },
+        signal?: AbortSignal,
+      ): Promise<{ readonly argv: readonly string[]; readonly denialSignatures?: readonly string[] }>
+    }
     /** Present only in a profile launched by dsh. */
     readonly profileContext?: { readonly name?: string; readonly dir?: string }
     /** The DSH web server; absent in headless-style hosts. */
@@ -94,7 +112,7 @@ declare module '@deepseek-ai/dsh-tools' {
   /** What a tool run knows about its call: its id, conversation and abort signal. */
   export interface ToolRunContext {
     callId: string
-    agent?: { id: string }
+    agent?: { id: string; session?: unknown }
     signal: AbortSignal
   }
 
@@ -174,6 +192,14 @@ declare module '@deepseek-ai/dsh-attachment' {
     /** Commit one ordered batch; rejects without saving anything when an image is refused. */
     saveImages(inputs: readonly SaveImageAttachment[]): Promise<readonly ImageAttachmentRef[]>
   }
+}
+
+declare module '@deepseek-ai/dsh-sandbox' {
+  export const ESCALATION_TARGETS: readonly string[]
+  export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+  export function validateEscalationArgs(sandboxPermissions: string | undefined, justification: string | undefined): void
+  export function approveEscalation(request: Record<string, unknown>, approval: Record<string, unknown>): Promise<SandboxMode>
+  export function sandboxDenialMarker(mode: string): string
 }
 
 declare module '@deepseek-ai/dsh-skill' {

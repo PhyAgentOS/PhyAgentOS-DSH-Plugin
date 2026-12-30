@@ -17,7 +17,7 @@ import { diagnoseSkill, type Diagnosis } from './doctor.js'
 import { checkEnvironment, type EnvironmentReport, type EnvironmentSkill } from './environment.js'
 import { EventLog } from './events.js'
 import { ForgeError } from './errors.js'
-import { CodeKernel, settlesWithin, type KernelReply, type KernelRunOptions, type KernelRunResult } from './kernel.js'
+import { CodeKernel, settlesWithin, type ConfineCommandFactory, type KernelReply, type KernelRunOptions, type KernelRunResult } from './kernel.js'
 import { packageSkill, type PackageSkillResult } from './package.js'
 import { installFromArchive, type LocalInstallResult } from './install.js'
 import { installSkill } from './install.js'
@@ -798,7 +798,8 @@ export class ForgeOperations {
 
   /** Run Python in the persistent session of one conversation; its tool calls go to the gateways of running Forge 2 skills. */
   async codeRun(session: string, code: string, options: KernelRunOptions = {}): Promise<KernelRunResult> {
-    const result = await this.codeSession(session).kernel.run(code, options)
+    const state = this.codeSession(session)
+    const result = await state.kernel.run(code, options)
     void this.events.append('code.run', {
       session,
       ok: result.ok,
@@ -812,14 +813,17 @@ export class ForgeOperations {
   }
 
   /** Interpreter of the sessions' virtual environment, created on first use. */
-  codePython(): Promise<string> {
-    return ensureCodeVenv({ home: this.paths.home })
+  codePython(workspaceRoot = join(this.paths.runtime, 'code'), confine?: ConfineCommandFactory, retryEnv?: NodeJS.ProcessEnv): Promise<{ path: string; warning?: string }> {
+    return ensureCodeVenv({ workspaceRoot, confine, retryEnv }).then(result => ({ path: result.python, warning: result.warning }))
   }
 
   /** Cancel the calls the code of a conversation left running in the background; its session goes on. */
   async codeCancel(session: string): Promise<void> {
     const state = this.codeSessions.get(session)
-    if (state !== undefined) await this.cancelStartedCalls(state, false)
+    if (state !== undefined) {
+      state.kernel.stopBackground()
+      await this.cancelStartedCalls(state, false)
+    }
   }
 
   /** End the session of one conversation, or every session when none is named. */
@@ -833,11 +837,11 @@ export class ForgeOperations {
   }
 
   private codeSession(name: string): CodeSession {
-    const existing = this.codeSessions.get(name)
-    if (existing !== undefined) return existing
+    const current = this.codeSessions.get(name)
+    if (current !== undefined) return current
     const session: CodeSession = {
       kernel: new CodeKernel({
-        python: () => this.codePython(),
+        python: (workspaceRoot, confine, retryEnv) => this.codePython(workspaceRoot, confine, retryEnv),
         cwd: join(this.paths.runtime, 'code'),
         dispatch: (method, params, signal) => this.codeRequest(session, method, params, signal),
         onStop: ended => this.cancelStartedCalls(session, ended),

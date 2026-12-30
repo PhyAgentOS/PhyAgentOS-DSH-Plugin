@@ -14,6 +14,7 @@ export type {
   BootstrapStep,
   BootstrapStepStatus,
   CodeVenvOptions,
+  CodeVenvResult,
 } from './bootstrap.js'
 export { ForgeCatalog } from './catalog.js'
 export type {

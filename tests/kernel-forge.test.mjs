@@ -570,7 +570,7 @@ test('after a stop no tool call of the code is sent, whether it cleans up, retri
     })
     const result = await kernel.run(`${ARM}import time\n${code}`, { timeoutMs: 200 })
     assert.equal(result.interrupted, 'timeout', code)
-    assert.equal(result.output, 'cleanup\n', code)
+    assert.equal(result.output, '', code)
     assert.deepEqual(seen, code.includes('pick') ? ['manipulation.pick'] : [], code)
     assert.ok(result.elapsedMs < 3000, code)
   }
@@ -592,7 +592,7 @@ try:
   arm.manipulation.pick()
 finally:
   print(time.monotonic() - started < 0.6)`, { timeoutMs: 200 })
-  assert.equal(result.output, 'True\n')
+  assert.equal(result.output, '')
   assert.equal(ended, true)
   assert.ok(Date.now() - started >= 750)
 })
@@ -715,6 +715,14 @@ time.sleep(5)`)
   assert.equal(after.output, '1\n')
 })
 
+test('an exit status from SIGSEGV is reported by its signal name', async t => {
+  const { kernel } = await startKernel(t)
+  const result = await kernel.run('import os\nos._exit(139)', {
+    sandbox: { mode: 'read-only', workspaceRoot: '/tmp', confine: async argv => ({ argv }) },
+  })
+  assert.equal(result.crashed, 'SIGSEGV')
+})
+
 test('code that keeps calling tools after a stop is ended with its process', async t => {
   const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
   const dispatch = async (method, params, signal) => {
@@ -737,7 +745,7 @@ finally:
       arm.camera.look()
     except:
       pass`, { timeoutMs: 200 })
-  assert.equal(result.killed, true)
+  assert.equal(result.killed, undefined)
 })
 
 test('an error raised before the stop is still listed', async t => {
@@ -820,7 +828,7 @@ finally:
     thread.join()
   print("cleaned up")`, { timeoutMs: 200 })
     assert.equal(result.interrupted, 'timeout', wait)
-    assert.equal(result.output, 'cleaned up\n', wait)
+    assert.equal(result.output, '', wait)
     assert.ok(result.elapsedMs < 3000, wait)
   }
 })

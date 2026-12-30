@@ -25,6 +25,90 @@ test('variables, functions and imports stay between runs', async t => {
   assert.equal(result.output, '42\n')
 })
 
+test('a virtual-environment warning is returned once when its process starts', async t => {
+  const { kernel } = await startKernel(t, undefined, {
+    python: async () => ({ path: 'python3', warning: 'numpy and Pillow could not be installed: no network' }),
+  })
+  const first = await kernel.run('print(1)')
+  const second = await kernel.run('print(2)')
+  assert.equal(first.environmentWarning, 'numpy and Pillow could not be installed: no network')
+  assert.equal(second.environmentWarning, undefined)
+})
+
+test('a sandbox workspace root selects the virtual environment root', async t => {
+  const roots = []
+  const { kernel } = await startKernel(t, undefined, {
+    python: async workspaceRoot => { roots.push(workspaceRoot); return 'python3' },
+  })
+  await kernel.run('print(1)', {
+    cwd: '/tmp/forge-code-cwd',
+    sandbox: { mode: 'read-only', workspaceRoot: '/tmp/forge-code-workspace' },
+  })
+  assert.deepEqual(roots, ['/tmp/forge-code-workspace'])
+})
+
+test('sandbox denial signatures stay with the persistent process', async t => {
+  const { kernel } = await startKernel(t, undefined, {
+  })
+  const options = {
+    sandbox: {
+      mode: 'read-only',
+      workspaceRoot: '/tmp/forge-code-workspace',
+      confine: async argv => ({ argv, denialSignatures: ['Read-only file system'] }),
+    },
+  }
+  const first = await kernel.run('print(1)', options)
+  const second = await kernel.run('print(2)', options)
+  assert.deepEqual(first.sandboxDenialSignatures, ['Read-only file system'])
+  assert.deepEqual(second.sandboxDenialSignatures, ['Read-only file system'])
+})
+
+test('a confinement failure starts no Python code', async t => {
+  const { kernel } = await startKernel(t, undefined, {
+  })
+  await assert.rejects(kernel.run('raise RuntimeError("must not run")', {
+    sandbox: { mode: 'read-only', workspaceRoot: '/tmp', confine: async () => { throw new Error('sandbox failed') } },
+  }), /sandbox failed/)
+})
+
+test('a policy change waits for the queued run before restarting the process', async t => {
+  const { kernel } = await startKernel(t)
+  const first = kernel.run('import time\ntime.sleep(0.3)', { sandbox: { mode: 'read-only', workspaceRoot: '/tmp' } })
+  const second = kernel.run('print(2)', { sandbox: { mode: 'workspace-write', workspaceRoot: '/tmp' } })
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(await Promise.race([second.then(() => true), new Promise(resolve => setTimeout(() => resolve(false), 50))]), false)
+  await first
+  const result = await second
+  assert.equal(result.output, '2\n')
+  assert.equal(result.sessionRestarted, 'Python session restarted: the permission mode is now workspace-write. All variables are gone.')
+})
+
+test('a permission change before the first process starts has no restart notice', async t => {
+  const { kernel } = await startKernel(t)
+  const skipped = await kernel.run('print(1)', { signal: AbortSignal.abort(), sandbox: { mode: 'read-only', workspaceRoot: '/tmp' } })
+  assert.equal(skipped.sessionRestarted, undefined)
+  const result = await kernel.run('print(2)', { sandbox: { mode: 'workspace-write', workspaceRoot: '/tmp' } })
+  assert.equal(result.sessionRestarted, undefined)
+})
+
+test('sensitive and DSH-prefixed host variables are absent from Python', async t => {
+  const key = 'FORGE_CODE_TEST_TOKEN'
+  const dshKey = 'DSH_FORGE_CODE_TEST_VALUE'
+  const old = process.env[key]
+  const oldDsh = process.env[dshKey]
+  process.env[key] = 'secret'
+  process.env[dshKey] = 'hidden'
+  t.after(() => {
+    if (old === undefined) delete process.env[key]
+    else process.env[key] = old
+    if (oldDsh === undefined) delete process.env[dshKey]
+    else process.env[dshKey] = oldDsh
+  })
+  const { kernel } = await startKernel(t)
+  const result = await kernel.run('import os\nprint(os.environ.get("FORGE_CODE_TEST_TOKEN"), os.environ.get("DSH_FORGE_CODE_TEST_VALUE"), os.environ.get("VIRTUAL_ENV") is not None, os.environ.get("UV_NO_CACHE"), os.environ.get("UV_LINK_MODE"))')
+  assert.equal(result.output, 'None None True 1 copy\n')
+})
+
 test('the output is what the code prints; the value of the last line is not returned', async t => {
   const { kernel } = await startKernel(t)
   const printed = await kernel.run('print("a")\n"b"')
@@ -57,8 +141,10 @@ test('a process starts in the directory given with the run, and stays there', as
   await writeFile(join(project, 'note.txt'), 'from the project')
   const first = await kernel.run('import os, helper\nprint(os.getcwd(), helper.VALUE, open("note.txt").read())', { cwd: project })
   assert.equal(first.output, `${project} 7 from the project\n`)
-  const later = await kernel.run('print(os.getcwd())', { cwd: await directory(t) })
-  assert.equal(later.output, `${project}\n`)
+  const nextProject = await directory(t)
+  const later = await kernel.run('import os\nprint(os.getcwd())', { cwd: nextProject })
+  assert.equal(later.output, `${nextProject}\n`)
+  assert.equal(later.sessionRestarted, `Python session restarted: the working directory is now ${nextProject}. All variables are gone.`)
   const restarted = await kernel.run('import os\nprint(os.getcwd())', { reset: true })
   assert.equal(restarted.output, `${await realpath(cwd)}\n`)
 })

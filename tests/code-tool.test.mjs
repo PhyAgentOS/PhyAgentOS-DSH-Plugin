@@ -106,7 +106,7 @@ test('a Python session that is gone adds one line', () => {
   )
   assert.equal(
     formatCodeResult({ ...ended, interrupted: 'timeout', killed: true }, 300000),
-    'hi\nTimeout after 300s. Code stopped.\nPython session killed. All variables are gone.',
+    'hi\nTimeout after 300s. Code stopped.\nPython session killed because the code did not stop within 5s. All variables are gone.',
   )
   assert.equal(
     formatCodeResult({ ...RESULT, crashedEarlier: 'SIGSEGV' }, 300000),
@@ -216,6 +216,126 @@ test('the code is shown on the call card', () => {
 test('the description says what is returned', () => {
   const { description } = forgeCode(returning(RESULT))
   assert.ok(description.includes('Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.'), description)
+  assert.ok(description.includes('within 5 seconds is killed'))
+  assert.ok(description.includes('same working directory share one virtual environment'))
+})
+
+test('sandbox escalation fields are always registered, but unavailable escalation does not execute code', async () => {
+  let ran = false
+  const tool = forgeCode({ codeRun: async () => { ran = true; return RESULT } }, { attachments: store() })
+  assert.deepEqual(tool.parameters.sandbox_permissions.enum, ['workspace-write', 'danger-full-access'])
+  const value = await tool.execute({ code: 'open("x", "w")', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.equal(value.code, 'SANDBOX_UNAVAILABLE')
+  assert.equal(ran, false)
+})
+
+test('an approved escalation uses a temporary session and leaves the original session untouched', async () => {
+  const runs = []
+  const disposed = []
+  let cancelled = false
+  const operations = {
+    codeRun: async (...args) => { runs.push(args); return RESULT },
+    codeDispose: async session => { disposed.push(session) },
+    codeCancel: async () => { cancelled = true },
+  }
+  const services = {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv, denialSignatures: ['Read-only file system'] }) },
+  }
+  const tool = forgeCode(operations, services)
+  const value = await tool.execute({ code: 'open("x", "w")', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.equal(value.ok, true)
+  assert.equal(runs[0][0], 's1:temporary:c1')
+  assert.equal(runs[0][2].sandbox.mode, 'workspace-write')
+  assert.deepEqual(disposed, ['s1:temporary:c1'])
+  assert.equal(cancelled, false)
+})
+
+test('a temporary session is disposed when codeRun throws', async () => {
+  const disposed = []
+  const tool = forgeCode({
+    codeRun: async () => { throw new Error('confine failed') },
+    codeDispose: async session => { disposed.push(session) },
+  }, {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv }) },
+  })
+  const value = await tool.execute({ code: 'print(1)', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.equal(value.code, 'FORGE_INTERNAL')
+  assert.deepEqual(disposed, ['s1:temporary:c1'])
+})
+
+test('a stopped temporary session cancels the original session background work', async () => {
+  const cancelled = []
+  const tool = forgeCode({
+    codeRun: async () => ({ ...RESULT, ok: false, interrupted: 'timeout' }),
+    codeCancel: async session => { cancelled.push(session) },
+    codeDispose: async () => undefined,
+  }, {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv }) },
+  })
+  await tool.execute({ code: 'while True: pass', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.deepEqual(cancelled, ['s1'])
+})
+
+test('a completed temporary session leaves the original session alone', async () => {
+  const cancelled = []
+  const tool = forgeCode({
+    codeRun: async () => RESULT,
+    codeCancel: async session => { cancelled.push(session) },
+    codeDispose: async () => undefined,
+  }, {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv }) },
+  })
+  await tool.execute({ code: 'print(1)', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.deepEqual(cancelled, [])
+})
+
+test('the three sandbox modes reach codeRun with their documented policy', async () => {
+  const modes = []
+  const tool = forgeCode({ codeRun: async (_session, _code, options) => {
+    modes.push([options.sandbox?.mode, options.sandbox?.confine === undefined])
+    return RESULT
+  } }, {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv }) },
+  })
+  const run = async sandbox_permissions => tool.execute({ code: 'print(1)', ...(sandbox_permissions === undefined ? {} : { sandbox_permissions, justification: 'use the requested mode' }) }, context())
+  await run(undefined)
+  await run('workspace-write')
+  await run('danger-full-access')
+  assert.deepEqual(modes, [['read-only', false], ['workspace-write', false], ['danger-full-access', true]])
+})
+
+test('a mounted sandbox provider is not called without a sandbox policy', async () => {
+  let confined = false
+  let options
+  const tool = forgeCode({ codeRun: async (_session, _code, value) => { options = value; return RESULT } }, {
+    attachments: store(),
+    sandbox: { confine: async argv => { confined = true; return { argv } } },
+  })
+  await tool.execute({ code: 'print(1)' }, context())
+  assert.equal(confined, false)
+  assert.equal(options.sandbox, undefined)
+})
+
+test('sandbox denial hints match case-insensitively and include os error 30', async () => {
+  const services = {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv, denialSignatures: ['READ-ONLY FILE SYSTEM'] }) },
+  }
+  const tool = forgeCode({ codeRun: async () => ({ ...RESULT, output: 'Read-only file system (os error 30)' }) }, services)
+  const value = await tool.execute({ code: 'open("x", "w")' }, context())
+  assert.match(value.text, /sandbox: file access denied/)
+  assert.ok(value.text.endsWith('[sandbox: send code with sandbox_permissions and justification to ask the user for wider access]'))
 })
 
 test('the example in the description runs as written', async t => {
