@@ -17,6 +17,13 @@ jobs:
         with:
           node-version: 24.22.3
           cache: pnpm
+      - name: Install sandbox and image dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap python3-numpy python3-pil
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / true
+          python3 -c 'import numpy, PIL'
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm test
