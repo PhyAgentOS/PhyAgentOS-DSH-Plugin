@@ -141,6 +141,12 @@ def _stops_seen():
     return getattr(threading.current_thread(), '_forge_stops', 0)
 
 
+def _unraisable_error(args):
+    """Print an error that no code can catch, such as one of a generator being closed, except after a stop."""
+    if _stops_seen() == STATE['stops']:
+        sys.__unraisablehook__(args)
+
+
 _start_thread = threading.Thread.start
 
 
@@ -957,6 +963,7 @@ NAMESPACE.update({
 
 signal.signal(signal.SIGINT, _on_signal)
 threading.excepthook = _thread_error
+sys.unraisablehook = _unraisable_error
 
 os.dup2(1, 2)
 sys.stdout.reconfigure(encoding='utf-8', errors='backslashreplace')

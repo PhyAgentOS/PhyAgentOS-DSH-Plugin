@@ -79,7 +79,7 @@ test('an error raised after the stop is not listed', async t => {
   assert.equal(result.output, '')
 })
 
-test('the cleanup of a generator that the stop closes runs to its end and leaves no text of its own', async t => {
+test('the cleanup of a generator that the stop closes does not run and leaves no text', async t => {
   const result = await stopped(t, `def frames():
   try:
     while True:
@@ -92,8 +92,21 @@ test('the cleanup of a generator that the stop closes runs to its end and leaves
     print("closed")
 for frame in frames():
   time.sleep(30)`)
-  assert.equal(result.output.includes('closing'), false)
-  assert.equal(result.output.includes('closed'), false)
+  assert.equal(result.output, '')
+})
+
+test('an error of a closed generator is printed when nothing was stopped', async t => {
+  const { kernel } = await startKernel(t)
+  const result = await kernel.run(`def frames():
+  try:
+    yield 1
+  finally:
+    raise ValueError("bad cleanup")
+for frame in frames():
+  break
+print("after")`)
+  assert.equal(result.ok, true)
+  assert.match(result.output, /Exception ignored[^]*ValueError: bad cleanup[^]*after/)
 })
 
 test('a second stop also ends the cleanup', async t => {
