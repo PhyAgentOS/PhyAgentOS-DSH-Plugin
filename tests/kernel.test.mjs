@@ -83,6 +83,13 @@ test('a policy change waits for the queued run before restarting the process', a
   assert.equal(result.sessionRestarted, 'Python session restarted: the permission mode is now workspace-write. All variables are gone.')
 })
 
+test('a session that no longer has a policy is told that nothing restricts it', async t => {
+  const { kernel } = await startKernel(t)
+  await kernel.run('x = 1', { sandbox: { mode: 'read-only', workspaceRoot: '/tmp' } })
+  const result = await kernel.run('print(2)')
+  assert.equal(result.sessionRestarted, 'Python session restarted: the permission mode is now danger-full-access. All variables are gone.')
+})
+
 test('a permission change before the first process starts has no restart notice', async t => {
   const { kernel } = await startKernel(t)
   const skipped = await kernel.run('print(1)', { signal: AbortSignal.abort(), sandbox: { mode: 'read-only', workspaceRoot: '/tmp' } })

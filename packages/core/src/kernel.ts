@@ -264,7 +264,7 @@ export class CodeKernel {
     if (this.proc !== null && (this.currentCwd !== cwd || this.currentSandboxKey !== sandboxKey)) {
       restarted = this.currentCwd !== cwd
         ? `Python session restarted: the working directory is now ${cwd}. All variables are gone.`
-        : `Python session restarted: the permission mode is now ${sandbox?.mode ?? 'read-only'}. All variables are gone.`
+        : `Python session restarted: the permission mode is now ${sandbox?.mode ?? 'danger-full-access'}. All variables are gone.`
       await this.endProcess(this.proc)
     }
     this.currentCwd = cwd
