@@ -14,6 +14,7 @@ import { join, relative } from 'node:path'
 const MODULES = [
   '@deepseek-ai/cordis',
   '@deepseek-ai/dsh-tools',
+  '@deepseek-ai/dsh-sandbox',
   '@deepseek-ai/dsh-skill',
   '@deepseek-ai/schemastery',
   '@deepseek-ai/dsh-client-ui-primitives',

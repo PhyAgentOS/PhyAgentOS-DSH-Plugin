@@ -2,6 +2,7 @@ export {
   bootstrapEnvironment,
   DEFAULT_DORA1_VERSION,
   DEFAULT_DORA_VERSION,
+  ensureCodeVenv,
   mergeForgeRowConfig,
 } from './bootstrap.js'
 export type {
@@ -12,6 +13,8 @@ export type {
   BootstrapResult,
   BootstrapStep,
   BootstrapStepStatus,
+  CodeVenvOptions,
+  CodeVenvResult,
 } from './bootstrap.js'
 export { ForgeCatalog } from './catalog.js'
 export type {
@@ -67,8 +70,18 @@ export {
 export type { ForgeGeneration } from './forge-version.js'
 export { ForgeError, ErrorCode } from './errors.js'
 export type { ErrorCodeValue } from './errors.js'
+export { newCodeFile } from './code-files.js'
 export { extractImages } from './images.js'
 export type { ResultImage } from './images.js'
+export { CodeKernel } from './kernel.js'
+export type {
+  CodeKernelOptions,
+  KernelCallError,
+  KernelDispatch,
+  KernelReply,
+  KernelRunOptions,
+  KernelRunResult,
+} from './kernel.js'
 export { installSkill } from './install.js'
 export type { InstallOptions, InstallResult } from './install.js'
 export { MANIFEST_VERSION, modelsForProfile, parseManifest, toolsForProfile } from './manifest.js'
@@ -118,12 +131,24 @@ export type { LocalDora1DaemonDetector, LocalDora1DaemonInfo } from './zenoh.js'
 export {
   DEFAULT_WAIT_TIMEOUT_MS,
   ForgeToolClient,
+  GatewayRequestError,
   TERMINAL_INVOCATION_PHASES,
 } from './tool-client.js'
 export type {
+  GatewayErrorBody,
   GatewayResult,
   GatewayTool,
   InvocationEvent,
+  InvokeOptions,
   WaitInvocationOptions,
   WaitInvocationResult,
 } from './tool-client.js'
+export {
+  dispatchErrorOutcome,
+  errorText,
+  invocationOutcome,
+  queryOutcome,
+  receiptInvocationId,
+  receiptOutcome,
+} from './tool-outcome.js'
+export type { ToolOutcome } from './tool-outcome.js'

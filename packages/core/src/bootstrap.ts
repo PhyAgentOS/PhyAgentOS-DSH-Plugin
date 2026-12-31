@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { chmod, copyFile, mkdir, rm, symlink } from 'node:fs/promises'
+import { chmod, copyFile, lstat, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
+import { ForgeError } from './errors.js'
 import {
   checkEnvironment,
   type EnvironmentExec,
@@ -12,6 +13,7 @@ import {
 } from './environment.js'
 import { expandHome, forgePaths } from './paths.js'
 import { DshProfileStore, type ForgeRowConfig } from './settings.js'
+import type { ConfineCommandFactory } from './kernel.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -99,10 +101,35 @@ export interface BootstrapResult {
   readonly environment?: EnvironmentReport
 }
 
+/** Options for ensuring the shared Python virtual environment used by `forge_code`. */
+export interface CodeVenvOptions {
+  /** Workspace root whose `.forge-code/venv` stores this environment. */
+  readonly workspaceRoot: string
+  /** Environment for probes and installer commands (defaults to `process.env`). */
+  readonly env?: NodeJS.ProcessEnv
+  /** Environment of a retry, which runs an interpreter the model can modify: without host secrets (defaults to `env`). */
+  readonly retryEnv?: NodeJS.ProcessEnv
+  /** Injectable command runner used for probing and creating the environment. */
+  readonly exec?: BootstrapExec
+  /** Wrap a retry of the model-modified environment under workspace-write. */
+  readonly confine?: ConfineCommandFactory
+}
+
+/** The interpreter and any one-time preparation warning for a kernel start. */
+export interface CodeVenvResult {
+  readonly python: string
+  readonly warning?: string
+}
+
 interface ParsedVersion {
   readonly major: number
   readonly minor: number
   readonly patch: number
+}
+
+interface MinimumVersion {
+  readonly major: number
+  readonly minor: number
 }
 
 interface InstallerTool {
@@ -110,6 +137,8 @@ interface InstallerTool {
   readonly command?: string
   readonly detail: string
 }
+
+const codeVenvCreations = new Map<string, Promise<CodeVenvResult>>()
 
 /**
  * Deterministically prepare a machine's Forge base runtime environment under `<home>`.
@@ -302,6 +331,86 @@ export async function bootstrapEnvironment(options: BootstrapOptions): Promise<B
     dora1: dora1Summary,
     steps,
     ...(environment === undefined ? {} : { environment }),
+  }
+}
+
+/**
+ * Create the workspace virtual environment when it is missing or its Python is gone, and return its interpreter.
+ * Concurrent callers share one creation.
+ */
+export async function ensureCodeVenv(options: CodeVenvOptions): Promise<CodeVenvResult> {
+  const venvDir = join(options.workspaceRoot, '.forge-code', 'venv')
+  const python = join(venvDir, 'bin', 'python')
+  const ready = join(venvDir, '.forge-ready')
+
+  const codeDirectory = join(options.workspaceRoot, '.forge-code')
+  const codeDirectoryInfo = await lstat(codeDirectory).catch(() => undefined)
+  if (codeDirectoryInfo?.isSymbolicLink()) {
+    throw new ForgeError('FORGE_CODE_ENV_MISSING', `${codeDirectory} must not be a symbolic link`)
+  }
+
+  const pending = codeVenvCreations.get(venvDir)
+  if (pending !== undefined) return pending
+
+  const env = options.env ?? process.env
+  const exec = options.exec ?? defaultExec
+  // The interpreter is a link to a Python of the machine, which may have been removed since.
+  if (existsSync(ready) && existsSync(python)) {
+    const preparation = prepareLibraries(venvDir, python, options.retryEnv ?? env, exec, options.confine, true)
+    codeVenvCreations.set(venvDir, preparation)
+    try {
+      return await preparation
+    } finally {
+      codeVenvCreations.delete(venvDir)
+    }
+  }
+
+  const creation = createCodeVenv(venvDir, python, ready, env, exec)
+  codeVenvCreations.set(venvDir, creation)
+  try {
+    return await creation
+  } finally {
+    codeVenvCreations.delete(venvDir)
+  }
+}
+
+async function prepareLibraries(
+  venvDir: string,
+  python: string,
+  env: NodeJS.ProcessEnv,
+  exec: BootstrapExec,
+  confine: ConfineCommandFactory | undefined,
+  runtimeEnvironment: boolean,
+): Promise<CodeVenvResult> {
+  const marker = join(venvDir, '.forge-libraries-ready')
+  if (existsSync(marker)) return { python }
+  try {
+    const uv = await detectUv(env, exec)
+    const command = uv === undefined
+      ? { file: python, args: ['-m', 'pip', 'install', 'numpy', 'Pillow'] }
+      : { file: uv.command ?? 'uv', args: ['pip', 'install', '--python', python, 'numpy', 'Pillow'] }
+    const commandEnv = !runtimeEnvironment
+      ? { ...env, UV_LINK_MODE: 'copy' }
+      : { ...env, VIRTUAL_ENV: venvDir, UV_NO_CACHE: '1', UV_LINK_MODE: 'copy' }
+    const wrapped = confine === undefined
+      ? { argv: [command.file, ...command.args] }
+      : await confine([command.file, ...command.args], undefined, 'workspace-write')
+    await exec(wrapped.argv[0]!, wrapped.argv.slice(1), {
+      timeoutMs: 300000,
+      env: commandEnv,
+    })
+    await writeIfMissing(marker)
+    return { python }
+  } catch (error) {
+    return { python, warning: `numpy and Pillow could not be installed: ${failureLine(error)}` }
+  }
+}
+
+async function writeIfMissing(path: string, content = ''): Promise<void> {
+  try {
+    await writeFile(path, content, { flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
 }
 
@@ -510,19 +619,78 @@ async function setupDoraGeneration(args: SetupDoraArgs): Promise<BootstrapBinary
   return { path: targetBin, version: formatted, status: 'installed' }
 }
 
+async function createCodeVenv(
+  venvDir: string,
+  python: string,
+  ready: string,
+  env: NodeJS.ProcessEnv,
+  exec: BootstrapExec,
+): Promise<CodeVenvResult> {
+  const failures: string[] = []
+  const attempt = async (command: readonly [string, string[]]): Promise<boolean> => {
+    try {
+      await exec(command[0], command[1], { timeoutMs: 180000, env })
+      await writeIfMissing(join(venvDir, '..', '.gitignore'), '*')
+      await writeIfMissing(ready)
+      return true
+    } catch (error) {
+      failures.push(`${formatCommand(command)}: ${failureLine(error)}`)
+      await rm(venvDir, { recursive: true, force: true })
+      return false
+    }
+  }
+
+  if (existsSync(venvDir)) await rm(venvDir, { recursive: true, force: true })
+  const uv = await detectUv(env, exec)
+  if (uv !== undefined && await attempt([uv.command ?? 'uv', ['venv', '--python', '3.12', '--seed', venvDir]])) {
+    return prepareLibraries(venvDir, python, env, exec, undefined, false)
+  }
+
+  const pythonTool = await detectPython(undefined, env, exec, { major: 3, minor: 10 })
+  if (
+    pythonTool.kind === 'python'
+    && pythonTool.command !== undefined
+    && await attempt([pythonTool.command, ['-m', 'venv', venvDir]])
+  ) {
+    return prepareLibraries(venvDir, python, env, exec, undefined, false)
+  }
+
+  if (failures.length > 0) {
+    throw new ForgeError('FORGE_CODE_ENV_MISSING', `could not create ${venvDir}: ${failures.join('; ')}`)
+  }
+  throw new ForgeError(
+    'FORGE_CODE_ENV_MISSING',
+    `no uv or Python interpreter found to create ${venvDir}; install uv, or python3 with the venv module`,
+  )
+}
+
+async function detectUv(env: NodeJS.ProcessEnv, exec: BootstrapExec): Promise<InstallerTool | undefined> {
+  try {
+    const { stdout } = await exec('uv', ['--version'], { timeoutMs: 5000, env })
+    return { kind: 'uv', command: 'uv', detail: firstLine(stdout) }
+  } catch {
+    return undefined
+  }
+}
+
 async function detectInstaller(
   explicitPython: string | undefined,
   env: NodeJS.ProcessEnv,
   exec: BootstrapExec,
 ): Promise<InstallerTool> {
   // Prefer `uv` when available: fast installs and automatic managed Python 3.12 support.
-  try {
-    const { stdout } = await exec('uv', ['--version'], { timeoutMs: 5000, env })
-    return { kind: 'uv', command: 'uv', detail: firstLine(stdout) }
-  } catch {
-    // fall back to python -m venv
-  }
+  const uv = await detectUv(env, exec)
+  if (uv !== undefined) return uv
 
+  return detectPython(explicitPython, env, exec)
+}
+
+async function detectPython(
+  explicitPython: string | undefined,
+  env: NodeJS.ProcessEnv,
+  exec: BootstrapExec,
+  minimum?: MinimumVersion,
+): Promise<InstallerTool> {
   const candidates = [
     explicitPython,
     env['DSH_FORGE_PYTHON'],
@@ -535,14 +703,25 @@ async function detectInstaller(
     try {
       const { stdout, stderr } = await exec(candidate, ['--version'], { timeoutMs: 5000, env })
       const text = `${stdout}${stderr ?? ''}`.trim()
-      if (parseVersion(text) !== undefined) {
-        return { kind: 'python', command: candidate, detail: firstLine(text) }
-      }
+      const version = parseVersion(text)
+      if (version === undefined) continue
+      if (
+        minimum !== undefined
+        && (version.major < minimum.major || (version.major === minimum.major && version.minor < minimum.minor))
+      ) continue
+      return { kind: 'python', command: candidate, detail: firstLine(text) }
     } catch {
       // try next candidate
     }
   }
   return { kind: 'none', detail: 'neither uv nor python3 is runnable' }
+}
+
+function failureLine(error: unknown): string {
+  const failed = error as { stderr?: string; message?: string }
+  const stderr = (failed.stderr ?? '').trim()
+  if (stderr.length > 0) return firstLine(stderr)
+  return firstLine(failed.message ?? String(error))
 }
 
 async function probeDoraVersion(

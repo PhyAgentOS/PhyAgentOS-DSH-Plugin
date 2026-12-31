@@ -77,9 +77,34 @@ See [deployment.md](deployment.md#0-用自然语言配置初始环境推荐) and
 | Local model search | Search local model weights under `~/.dsh/forge/models`, inspect details and verify SHA256. | `forge_model_search`, `forge_model_info`, `forge_model_verify` |
 | Start | Start robot-control-sim / mujoco-piper after preflight succeeds and confirm readiness. | `forge_runtime_start`, `forge_runtime_status` |
 | Query | Call sim.get_robot_info on the running skill to read joints and limits. | `forge_tool_context`, `forge_tool_call` |
+| Run a series of tool calls | Write Python that calls several tools of a running skill and decides what to do next from the results. | `forge_code` |
 | Stop | Stop robot-control-sim and confirm its final state. | `forge_runtime_stop` |
 
 The two built-in skills are agent instructions, not downloaded robot runtimes. An empty `forge_skill_list` is expected before installation; use `forge_skill_search` for registry discovery.
+
+### `forge_code`
+
+`forge_code` calls the Gateway tools of running skills from a Python session. Each conversation has its own session, which runs in the working directory of that conversation: variables, imports and functions stay between calls, so later calls in the same conversation can keep using them, and other conversations are separate. Use it when you need several tool calls with decisions between them (loops, `if`, `try`); use `forge_tool_call` when you only need one call and a look at its result. The session supports Forge 2 skills and prepares `.forge-code/venv` in its working directory on the first call. Conversations with the same working directory share it, while different working directories have separate environments.
+
+```python
+print(forge.skills())            # running skills
+myarm = forge.skill("dual-arm")  # skill and tool names are examples
+print(myarm)                     # lists the skill's tools
+view = myarm.camera.look(camera="top")   # call a tool and wait for it
+show(view["image"], caption="top view")  # give the image to the model
+left = myarm.start("motion.move_pose", arm="left", xyz=[0.3, 0.2, 0.2])   # returns a handle at once
+right = myarm.start("motion.move_pose", arm="right", xyz=[0.3, -0.2, 0.2])
+left.wait()
+right.wait()                     # both actions run at the same time
+```
+
+- Three things are returned to the model: what the code prints, the images it passes to `show(x)`, and an uncaught error (the failing line and the error message). The value of the last line is not shown by itself.
+- When the code prints more than 16000 characters, or shows more images than DSH takes at once, what does not fit is saved in the system's temporary directory and the result gives the path.
+- A failed tool raises `ToolError` (`OutcomeUnknown` when the result cannot be confirmed, `ToolStopped` when the call stopped before it finished: stopped by the skill or the Gateway, or cancelled, including `call.cancel()` and a stop); catch it with `try`/`except` and take another approach.
+- When you stop the call or the time limit (`timeout_ms`, default 5 minutes) is reached, the code receives `KeyboardInterrupt`, the rest of it does not run, and running calls are asked to cancel; code in `finally` and `except` blocks does not run after the stop, and threads started before the stop can no longer call tools; variables are kept. Code that has not stopped within 5 seconds is ended together with its Python process, and the variables are lost. A call that cannot be confirmed as stopped needs `forge_runtime_stop` (`force`) or `forge stop <skill> --force`, which requires an explicit user instruction.
+- Images in tool results are `Image` objects; only images passed to `show(x)` are given to the model, whether a tool returned them or the code created them. `x` can also be the path of an image file.
+- The working directory's `.forge-code/venv` preinstalls numpy and Pillow when possible (a failure is reported and retried later). Installing [uv](https://docs.astral.sh/uv/) on the machine first is recommended: it does not download the packages again for another working directory. Without uv the environment is created with the `venv` module of a system Python, which `DSH_FORGE_PYTHON` can select. With uv, install another package with `subprocess.run(["uv", "pip", "install", "scipy"])`; without uv, use `subprocess.run([sys.executable, "-m", "pip", "install", "scipy"])`. It remains available to later conversations in the same working directory. Installing in read-only mode requires a one-shot wider `sandbox_permissions` request with `justification`, and approved code runs in a temporary session.
+- `reset` clears the variables of this conversation; running calls are cancelled.
 
 ## Run a skill
 

@@ -11,6 +11,11 @@
       "hash": "sha256:b6f195cb9042028d82e46caa1ce71c5b2848f21d3e7b32aa9a1a76cb9cc156fe",
       "files": 9
     },
+    "@deepseek-ai/dsh-sandbox": {
+      "version": "0.2.2-rc.1",
+      "hash": "sha256:12fc1ba25b50ee7e6cdd1b69c523f79ecaedbc0d88778e383a6974227285e072",
+      "files": 5
+    },
     "@deepseek-ai/dsh-skill": {
       "version": "0.2.2-rc.1",
       "hash": "sha256:06b60107983825cb4c6421be128cace64666818af4b7037fe0d60695e302ecd2",

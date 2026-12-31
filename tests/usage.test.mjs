@@ -11,6 +11,7 @@ function harness() {
   const ctx = {
     logger: { info: () => undefined, warn: () => undefined },
     effect: fn => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => undefined },
+    on: () => () => undefined,
     inject: (_keys, callback) => callback(ctx),
     skills: {
       registerProvider: () => () => undefined,
@@ -50,6 +51,10 @@ test('registers the forge-usage skill and the system prompt section', () => {
   assert.doesNotMatch(rules.text, /never forge_runtime_start/i)
   assert.match(rules.text, /Forge 1 and Forge 2.*forge_runtime_start/i)
   assert.match(rules.text, /PAOS_SKILL_ROOT/)
+  assert.match(skills[0].content, /forge_code/)
+  assert.match(tools.text, /forge_code/)
+  assert.doesNotMatch(rules.text, /forge_code/)
+  assert.match(skills[1].content, /forge_code/)
 })
 
 test('prompt flags can turn both off', () => {

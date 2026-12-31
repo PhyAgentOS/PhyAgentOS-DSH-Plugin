@@ -35,10 +35,34 @@ declare module '@deepseek-ai/cordis' {
       register(definition: import('@deepseek-ai/dsh-tools').ToolDefinition): Disposable
     }
     effect(fn: () => (() => void) | void): Disposable
+    /** Listen to a host event; the returned function removes the listener. */
+    on(name: string, listener: (...args: any[]) => unknown, options?: { prepend?: boolean }): () => void
     /** Resolve an optional service; undefined while it is not mounted. */
     get<K extends string & keyof this>(name: K, strict?: boolean): undefined | this[K]
     get(name: string, strict?: boolean): any
     readonly attachments: import('@deepseek-ai/dsh-attachment').AttachmentStore
+    readonly workingDirectory: {
+      /** The directory the conversation of `agent` works in. */
+      ensure(agent: { id: string }, signal: AbortSignal): Promise<string>
+    }
+    /** The file-sandbox policy service, when the DSH sandbox policy plugin is mounted. */
+    readonly sandboxPolicy?: {
+      resolve(request?: { readonly session?: unknown }): {
+        readonly mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+        readonly workspaceRoot: string
+      }
+    }
+    /** The process sandbox provider, when the DSH sandbox plugin is mounted. */
+    readonly sandbox?: {
+      confine(
+        argv: readonly string[],
+        policy: {
+          readonly mode: 'read-only' | 'workspace-write' | 'danger-full-access'
+          readonly workspaceRoot: string
+        },
+        signal?: AbortSignal,
+      ): Promise<{ readonly argv: readonly string[]; readonly denialSignatures?: readonly string[] }>
+    }
     /** Present only in a profile launched by dsh. */
     readonly profileContext?: { readonly name?: string; readonly dir?: string }
     /** The DSH web server; absent in headless-style hosts. */
@@ -85,12 +109,36 @@ declare module '@deepseek-ai/dsh-tools' {
     render(args: unknown, value: T): import('@deepseek-ai/dsh-llm').ContentBlock[]
   }
 
+  /** What a tool run knows about its call: its id, conversation and abort signal. */
+  export interface ToolRunContext {
+    callId: string
+    agent?: { id: string; session?: unknown }
+    signal: AbortSignal
+  }
+
+  /** What DSH reports of a tool run once it has finished. */
+  export interface ToolExecutionOutcome {
+    content: import('@deepseek-ai/dsh-llm').ContentBlock[]
+    isError?: boolean
+    error?: { message: string; info?: { code?: string } }
+  }
+
+  /** How a tool call is shown on the call card. */
+  export interface ToolCallView {
+    card: 'generic'
+    title: string
+    kind?: string
+    rawInput?: unknown
+  }
+
   export interface ToolDefinition {
     name: string
     description: string
     parameters: unknown
     output: ToolOutput<unknown>
-    execute(args: any, exec: any): Promise<unknown>
+    execute(args: any, exec: ToolRunContext): Promise<unknown>
+    presentCall?(args: any): ToolCallView
+    finalizeContent?(exec: ToolRunContext, result: ToolExecutionOutcome): import('@deepseek-ai/dsh-llm').ContentBlock[] | undefined
   }
 
   export interface DefineToolOptions<T> {
@@ -98,7 +146,9 @@ declare module '@deepseek-ai/dsh-tools' {
     description: string
     parameters?: unknown
     output: ToolOutput<T>
-    execute(args: any, exec: any): Promise<T>
+    execute(args: any, exec: ToolRunContext): Promise<T>
+    presentCall?(args: any): ToolCallView
+    finalizeContent?(exec: ToolRunContext, result: ToolExecutionOutcome): import('@deepseek-ai/dsh-llm').ContentBlock[] | undefined
   }
 
   export function defineTool<T>(options: DefineToolOptions<T>): ToolDefinition
@@ -138,9 +188,18 @@ declare module '@deepseek-ai/dsh-attachment' {
   }
 
   export interface AttachmentStore {
+    readonly imageLimits: { readonly maxImagesPerMessage: number }
     /** Commit one ordered batch; rejects without saving anything when an image is refused. */
     saveImages(inputs: readonly SaveImageAttachment[]): Promise<readonly ImageAttachmentRef[]>
   }
+}
+
+declare module '@deepseek-ai/dsh-sandbox' {
+  export const ESCALATION_TARGETS: readonly string[]
+  export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access'
+  export function validateEscalationArgs(sandboxPermissions: string | undefined, justification: string | undefined): void
+  export function approveEscalation(request: Record<string, unknown>, approval: Record<string, unknown>): Promise<SandboxMode>
+  export function sandboxDenialMarker(mode: string): string
 }
 
 declare module '@deepseek-ai/dsh-skill' {
