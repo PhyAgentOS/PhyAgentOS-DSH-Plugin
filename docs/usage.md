@@ -103,7 +103,7 @@ right.wait()                     # 两个动作同时执行
 - 工具失败时抛 `ToolError`（结果未知为 `OutcomeUnknown`，没做完就停了为 `ToolStopped`：被 skill 或 Gateway 停下，或被取消，包括 `call.cancel()` 和点停止），可以用 `try`/`except` 接住并换一种做法。
 - 点停止或超时（`timeout_ms`，默认 5 分钟）时代码收到 `KeyboardInterrupt`，后面的不再执行，还在执行的调用会被请求取消；停止后 `finally` 和 `except` 里的代码不执行，停止之前开的线程以后不能再调工具；变量保留。5 秒还停不下来的代码会连同 Python 进程一起结束，变量也就没了。停不住的调用用 `forge_runtime_stop`（`force`）或 `forge stop <skill> --force` 才能强制停下，这需要用户明确要求。
 - 工具返回的图片是 `Image` 对象，只有 `show(x)` 过的图片才会交给模型，工具返回的和代码自己生成的都一样。`x` 也可以是图片文件的路径。
-- 工作目录里的 `.forge-code/venv` 会在第一次调用时预装 numpy 和 Pillow（装不上时会说明，之后仍可重试）。建议先在机器上装好 [uv](https://docs.astral.sh/uv/)，换一个工作目录时它不用重新下载；没有 uv 时用系统 Python 的 `venv` 建，可以用 `DSH_FORGE_PYTHON` 指定用哪个 Python。有 uv 时这样安装库：`subprocess.run(["uv", "pip", "install", "numpy"])`，没有 uv 时用 `subprocess.run([sys.executable, "-m", "pip", "install", "numpy"])`；安装结果会保留给同一工作目录的后续对话。只读模式下装库需要用 `sandbox_permissions` 和 `justification` 申请一次更宽权限，获批的代码在临时会话里运行。
+- 工作目录里的 `.forge-code/venv` 会在第一次调用时预装 numpy 和 Pillow（装不上时会说明，之后仍可重试）。建议先在机器上装好 [uv](https://docs.astral.sh/uv/)，换一个工作目录时它不用重新下载；没有 uv 时用系统 Python 的 `venv` 建，可以用 `DSH_FORGE_PYTHON` 指定用哪个 Python。有 uv 时这样安装库：`subprocess.run(["uv", "pip", "install", "scipy"])`，没有 uv 时用 `subprocess.run([sys.executable, "-m", "pip", "install", "scipy"])`；安装结果会保留给同一工作目录的后续对话。只读模式下装库需要用 `sandbox_permissions` 和 `justification` 申请一次更宽权限，获批的代码在临时会话里运行。
 - `reset` 清空这个对话的变量，正在执行的调用会被取消。
 
 ## 运行 skill

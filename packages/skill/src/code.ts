@@ -16,7 +16,7 @@ import { ForgeError, newCodeFile, type ForgeOperations, type KernelRunResult, ty
 import { saveImages } from './images.js'
 
 export const CODE_TOOL_DESCRIPTION = [
-  'Run Python in the persistent session of this conversation, in its working directory. Variables, imports and functions stay between calls. Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.',
+  'Run Python in the persistent session of this conversation, in its working directory. Variables, imports and functions stay between calls. Returns what the code prints and the images it passes to show(). The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.',
   'The code can call the tools of running Forge 2 skills, the same tools as forge_tool_call. Start a skill with forge_runtime_start first. Example, for a running skill named dual-arm that has a tool named motion.move_pose:',
   '  print(forge.skills())              # names of the running skills',
   '  mybot = forge.skill("dual-arm")    # pick one skill and name it mybot',

@@ -215,7 +215,7 @@ test('the code is shown on the call card', () => {
 
 test('the description says what is returned', () => {
   const { description } = forgeCode(returning(RESULT))
-  assert.ok(description.includes('Returns only what the code prints. The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.'), description)
+  assert.ok(description.includes('Returns what the code prints and the images it passes to show(). The value of the last line is not returned, so print what you want to see. An uncaught error stops the code and returns the failing line and the error message.'), description)
   assert.ok(description.includes('within 5 seconds is killed'))
   assert.ok(description.includes('same working directory share one virtual environment'))
 })
