@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -114,6 +115,19 @@ test('sensitive and DSH-prefixed host variables are absent from Python', async t
   const { kernel } = await startKernel(t)
   const result = await kernel.run('import os\nprint(os.environ.get("FORGE_CODE_TEST_TOKEN"), os.environ.get("DSH_FORGE_CODE_TEST_VALUE"), os.environ.get("VIRTUAL_ENV") is not None, os.environ.get("UV_NO_CACHE"), os.environ.get("UV_LINK_MODE"))')
   assert.equal(result.output, 'None None True 1 copy\n')
+})
+
+test('python3 started by the code is the one of the virtual environment, and other programs stay reachable', async t => {
+  const venv = join(await directory(t), 'venv')
+  execFileSync('python3', ['-m', 'venv', '--without-pip', venv])
+  const before = process.env.PATH
+  const { kernel } = await startKernel(t, undefined, { python: join(venv, 'bin', 'python') })
+  const result = await kernel.run(`import subprocess, sys
+print(sys.prefix)
+print(subprocess.run(["python3", "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True).stdout, end="")
+print(subprocess.run(["git", "--version"], capture_output=True).returncode)`)
+  assert.equal(result.output, `${venv}\n${venv}\n0\n`)
+  assert.equal(process.env.PATH, before)
 })
 
 test('the output is what the code prints; the value of the last line is not returned', async t => {
