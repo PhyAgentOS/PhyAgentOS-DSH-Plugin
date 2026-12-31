@@ -809,7 +809,11 @@ export class ForgeOperations {
       crashed: result.crashed ?? null,
       killed: result.killed === true,
     })
-    return result
+    const stillRunning: string[] = []
+    for (const { skill, tool, ended } of state.started.values()) {
+      if (!await settlesWithin(ended, 0)) stillRunning.push(`${skill} ${tool}`)
+    }
+    return stillRunning.length === 0 ? result : { ...result, stillRunning }
   }
 
   /** Interpreter of the sessions' virtual environment, created on first use. */

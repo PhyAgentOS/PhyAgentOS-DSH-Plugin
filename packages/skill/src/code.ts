@@ -69,6 +69,7 @@ export function formatCodeResult(result: KernelRunResult, timeoutMs: number): st
   const output = result.output.endsWith('\n') ? result.output.slice(0, -1) : result.output
   if (output !== '') lines.push(output)
   else if (ending.length === 0) lines.push('(no output)')
+  if (result.stillRunning !== undefined) ending.push(`Still running in the background: ${result.stillRunning.join(', ')}`)
   return [...lines, ...ending].join('\n')
 }
 
@@ -184,7 +185,8 @@ async function executeCode(
     const denialNotes = denial ? [sandboxDenialMarker(runPolicy!.mode), ESCALATION_HINT] : []
     const text = [
       result.environmentWarning,
-      formatCodeResult(result, timeoutMs),
+      // The end of a temporary session cancels its calls.
+      formatCodeResult(temporary ? { ...result, stillRunning: undefined } : result, timeoutMs),
       ...notes,
       ...denialNotes,
     ].filter((line): line is string => line !== undefined).join('\n')

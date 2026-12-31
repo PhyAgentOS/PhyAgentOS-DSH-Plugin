@@ -107,6 +107,8 @@ export interface KernelRunResult extends RunText {
   readonly crashedEarlier?: string
   /** Why the persistent session was restarted before this run. */
   readonly sessionRestarted?: string
+  /** The calls left running in the background when the code ended, each as `<skill> <tool>`; absent when there are none. */
+  readonly stillRunning?: readonly string[]
   readonly environmentWarning?: string
   readonly sandboxDenialSignatures?: readonly string[]
   readonly elapsedMs: number

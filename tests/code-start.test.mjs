@@ -159,6 +159,38 @@ test('a call handle stays usable in the next runs', async t => {
   assert.equal(third.output, "{'arrived': True} True\n")
 })
 
+test('the result names the calls that still run when the code ends, with or without an error', async t => {
+  const { operations } = await setupCode(t, {
+    'left.move': { semantics: 'action', durationMs: 600, result: ok({ arrived: true }) },
+    'right.move': { semantics: 'action', http: 503, error: { code: 'BUSY', message: 'right arm is busy' } },
+  })
+  const refused = await operations.codeRun('s', `${ARM}left = arm.start("left.move")
+right = arm.start("right.move")
+left.wait()`)
+  assert.equal(refused.ok, false)
+  assert.match(refused.output, /right arm is busy/)
+  assert.deepEqual(refused.stillRunning, ['forge2-minimal left.move'])
+  const later = await operations.codeRun('s', 'print("photo")')
+  assert.deepEqual(later.stillRunning, ['forge2-minimal left.move'])
+  const waited = await operations.codeRun('s', 'print(left.wait())')
+  assert.equal(waited.output, "{'arrived': True}\n")
+  assert.equal(waited.stillRunning, undefined)
+})
+
+test('a call that ended without wait() and a cancelled one are not named', async t => {
+  const { operations } = await setupCode(t, {
+    'left.move': { semantics: 'action', durationMs: 50, result: ok({ arrived: true }) },
+    'right.move': { semantics: 'action', hang: true },
+  })
+  const ended = await operations.codeRun('s', `${ARM}import time
+left = arm.start("left.move")
+while not left.done(): time.sleep(0.02)`)
+  assert.equal(ended.stillRunning, undefined)
+  const stopped = await operations.codeRun('s', 'right = arm.start("right.move")\ntime.sleep(30)', { timeoutMs: 300 })
+  assert.equal(stopped.interrupted, 'timeout')
+  assert.equal(stopped.stillRunning, undefined)
+})
+
 test('a stop cancels the calls that run in the background', async t => {
   const { operations, gateway } = await setupCode(t, {
     'base.move': { semantics: 'action', hang: true },

@@ -84,6 +84,10 @@ test('the text is what the code printed, and nothing else', () => {
   assert.equal(formatCodeResult({ ...RESULT, ok: false, output: 'hi\nTraceback (cell 1):' }, 300000), 'hi\nTraceback (cell 1):')
   assert.equal(formatCodeResult({ ...RESULT, output: '' }, 300000), '(no output)')
   assert.equal(formatCodeResult({ ...RESULT, output: '\n' }, 300000), '(no output)')
+  assert.equal(
+    formatCodeResult({ ...RESULT, output: '', stillRunning: ['dual-arm left.move', 'dual-arm right.move'] }, 300000),
+    '(no output)\nStill running in the background: dual-arm left.move, dual-arm right.move',
+  )
 })
 
 test('a stop adds one line, with the time limit when that was the reason', () => {
@@ -280,6 +284,21 @@ test('a stopped temporary session cancels the original session background work',
   })
   await tool.execute({ code: 'while True: pass', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
   assert.deepEqual(cancelled, ['s1'])
+})
+
+test('a temporary session does not name calls as running, since its end cancels them', async () => {
+  const tool = forgeCode({
+    codeRun: async () => ({ ...RESULT, stillRunning: ['dual-arm left.move'] }),
+    codeDispose: async () => undefined,
+  }, {
+    attachments: store(),
+    sandboxPolicy: { resolve: () => ({ mode: 'read-only', workspaceRoot: '/work' }) },
+    sandbox: { confine: async argv => ({ argv }) },
+  })
+  const temporary = await tool.execute({ code: 'print(1)', sandbox_permissions: 'workspace-write', justification: 'write the requested file' }, context())
+  assert.equal(temporary.text, 'hi')
+  const persistent = await tool.execute({ code: 'print(1)' }, context())
+  assert.equal(persistent.text, 'hi\nStill running in the background: dual-arm left.move')
 })
 
 test('a completed temporary session leaves the original session alone', async () => {
