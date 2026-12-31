@@ -961,6 +961,9 @@ NAMESPACE.update({
     '__check_stop__': _check_stop,
 })
 
+# Set here and not by the host, which looks up the program that starts the sandbox on PATH: code can write to this directory.
+os.environ['PATH'] = os.pathsep.join(filter(None, (os.path.dirname(sys.executable), os.environ.get('PATH'))))
+
 signal.signal(signal.SIGINT, _on_signal)
 threading.excepthook = _thread_error
 sys.unraisablehook = _unraisable_error

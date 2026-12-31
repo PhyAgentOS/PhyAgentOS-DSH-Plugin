@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { constants as osConstants } from 'node:os'
-import { delimiter, dirname } from 'node:path'
+import { dirname } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
@@ -584,9 +584,7 @@ export class CodeKernel {
 
 function sanitizedEnvironment(python: string): NodeJS.ProcessEnv {
   const env = sanitizedHostEnvironment()
-  const bin = dirname(python)
-  env['VIRTUAL_ENV'] = dirname(bin)
-  env['PATH'] = `${bin}${delimiter}${env['PATH'] ?? ''}`
+  env['VIRTUAL_ENV'] = dirname(dirname(python))
   env['UV_NO_CACHE'] = '1'
   env['UV_LINK_MODE'] = 'copy'
   return env

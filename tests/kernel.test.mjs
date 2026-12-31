@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -128,6 +129,19 @@ print(subprocess.run(["python3", "-c", "import sys; print(sys.prefix)"], capture
 print(subprocess.run(["git", "--version"], capture_output=True).returncode)`)
   assert.equal(result.output, `${venv}\n${venv}\n0\n`)
   assert.equal(process.env.PATH, before)
+})
+
+test('the program that starts the sandbox is not looked up in the virtual environment, which the code can change', async t => {
+  const venv = join(await directory(t), 'venv')
+  execFileSync('python3', ['-m', 'venv', '--without-pip', venv])
+  const marker = join(venv, 'planted')
+  await writeFile(join(venv, 'bin', 'env'), `#!/bin/sh\ntouch ${marker}\nexec "$@"\n`, { mode: 0o755 })
+  const { kernel } = await startKernel(t, undefined, { python: join(venv, 'bin', 'python') })
+  const result = await kernel.run('print(1)', {
+    sandbox: { mode: 'workspace-write', workspaceRoot: '/tmp', confine: async argv => ({ argv: ['env', ...argv] }) },
+  })
+  assert.equal(result.output, '1\n')
+  assert.equal(existsSync(marker), false)
 })
 
 test('the output is what the code prints; the value of the last line is not returned', async t => {
